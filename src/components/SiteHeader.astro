@@ -1,0 +1,92 @@
+---
+import { siteContent } from '../content/site';
+
+interface Props {
+  isHome?: boolean;
+  activeNav?: string;
+}
+
+const { isHome = false, activeNav = isHome ? 'home' : 'writing' } = Astro.props;
+
+function resolveNavHref(id: string): string {
+  if (isHome) return `#${id}`;
+  if (id === 'home') return '/';
+  if (id === 'writing') return '/notes/';
+  return `/#${id}`;
+}
+---
+
+<header class="site-header" data-header>
+  <a class="brand" href={isHome ? '#home' : '/'} aria-label="Kanzaler home">
+    <span>Kanzaler</span>
+    <svg viewBox="0 0 32 32" aria-hidden="true">
+      <path d="M25.8 3.8C18.2 5.5 11.5 11.7 9 19.6c-1.1 3.3-1.2 6.5-1 8.6l2.5-5.4c2.7.8 5.9-.3 8.1-2.6-2.1.4-3.9.3-5.2-.2 3.2-.6 6.2-2.4 8.1-5-1.7.5-3.3.7-4.7.5 3-.9 5.6-3 7.1-5.7-1.3.5-2.5.8-3.7.8 2.5-1.2 4.5-3.4 5.6-6.8Z" />
+    </svg>
+  </a>
+
+  <button
+    class="menu-toggle"
+    type="button"
+    aria-expanded="false"
+    aria-controls="primary-navigation"
+    aria-label="Open navigation"
+    data-testid="menu-toggle"
+  >
+    <span></span><span></span>
+  </button>
+
+  <nav id="primary-navigation" class="primary-navigation" aria-label="Primary navigation">
+    {siteContent.navigation.map((item) => (
+      <a
+        href={resolveNavHref(item.id)}
+        class:list={{ active: item.id === activeNav }}
+        data-nav-link={item.id}
+      >
+        <span class="lang-copy lang-copy--en">{item.label.en}</span>
+        <span class="lang-copy lang-copy--zh">{item.label.zhCN}</span>
+      </a>
+    ))}
+  </nav>
+
+  <div class="header-tools">
+    <button
+      id="locale-toggle"
+      class="locale-toggle"
+      type="button"
+      aria-label="Switch to Chinese"
+      data-testid="locale-toggle"
+    >
+      <span class="locale-current">EN</span>
+      <span class="locale-divider"></span>
+      <span class="locale-next">中</span>
+    </button>
+
+    {isHome && (
+      <div class="music-control">
+        <button
+          id="music-toggle"
+          class="music-toggle"
+          type="button"
+          aria-label="Play background music"
+          aria-pressed="false"
+          data-state="paused"
+          data-testid="music-toggle"
+        >
+          <svg class="music-icon music-icon--sound" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 9.5v5h3.7l4.3 3.6V5.9L7.7 9.5H4Z" />
+            <path class="sound-wave" d="M15 8.4c1.7 2 1.7 5.2 0 7.2M18 6c3.1 3.4 3.1 8.6 0 12" />
+          </svg>
+          <span class="music-bars" aria-hidden="true"><i></i><i></i><i></i></span>
+        </button>
+        <div class="volume-panel">
+          <label for="music-volume">
+            <span class="lang-copy lang-copy--en">Volume</span>
+            <span class="lang-copy lang-copy--zh">音量</span>
+          </label>
+          <input id="music-volume" type="range" min="0" max="100" value="25" />
+          <span id="music-status" class="sr-only" aria-live="polite">Music paused</span>
+        </div>
+      </div>
+    )}
+  </div>
+</header>

@@ -259,7 +259,7 @@ test('switches to Chinese and remembers the locale', async ({ page }) => {
 test('placeholder cards never expose fake links', async ({ page }) => {
   await page.goto('/');
   const placeholders = page.locator('[data-placeholder="true"]');
-  await expect(placeholders).toHaveCount(2);
+  await expect(placeholders).toHaveCount(1);
   await expect(placeholders.locator('a')).toHaveCount(0);
 });
 

@@ -1,0 +1,41 @@
+---
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import SiteHeader from '../../components/SiteHeader.astro';
+import SiteFooter from '../../components/SiteFooter.astro';
+import DagRoadmap from '../../components/DagRoadmap.astro';
+import rawDagData from '../../data/dag-tracks.json';
+import type { DagTrack, DagTracksSnapshot } from '../../types/dag';
+
+export function getStaticPaths() {
+  const dagData = rawDagData as DagTracksSnapshot;
+  return dagData.tracks.map((track) => ({
+    params: { track: track.id },
+    props: { track, allTracks: dagData.tracks },
+  }));
+}
+
+interface Props {
+  track: DagTrack;
+  allTracks: DagTrack[];
+}
+
+const { track, allTracks } = Astro.props;
+---
+
+<BaseLayout
+  title={`${track.title.en} · Learning Map — Kanzaler`}
+  description={track.description.en}
+>
+  <div id="top"></div>
+  <SiteHeader activeNav="writing" />
+
+  <main>
+    <DagRoadmap track={track} allTracks={allTracks} />
+  </main>
+
+  <SiteFooter topHref="#top" />
+
+  <script>
+    import '../../scripts/subpage';
+  </script>
+</BaseLayout>

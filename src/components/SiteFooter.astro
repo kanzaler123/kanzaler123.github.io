@@ -1,0 +1,16 @@
+---
+interface Props {
+  topHref?: string;
+}
+
+const { topHref = '#home' } = Astro.props;
+---
+
+<footer class="site-footer">
+  <span>Kanzaler ✦</span>
+  <p>
+    <span class="lang-copy lang-copy--en">Made beneath a quiet digital sky.</span>
+    <span class="lang-copy lang-copy--zh">写于静谧星夜，记录求索之路。</span>
+  </p>
+  <a href={topHref} aria-label="Back to top">↑</a>
+</footer>

@@ -1,0 +1,539 @@
+{
+  "schemaVersion": 1,
+  "tracks": [
+    {
+      "id": "ai-agent",
+      "title": {
+        "en": "AI Agent Engineering",
+        "zhCN": "AI Agent 工程"
+      },
+      "description": {
+        "en": "From LLM inference mechanics and structured prompting to RAG, agent execution loops, memory, and evaluation.",
+        "zhCN": "从大模型推理的底层机制出发，沿结构化提示、检索增强、状态机循环与评测体系一路铺展。"
+      },
+      "order": 1,
+      "href": "/notes/ai-agent/",
+      "topoOrder": [
+        "llm-basics",
+        "prompt-engineering",
+        "agent-loop",
+        "rag-architecture",
+        "agent-memory",
+        "eval-observability"
+      ],
+      "stages": [
+        {
+          "stageOrder": 1,
+          "stage": "基础层",
+          "stageEn": "Foundations",
+          "nodeIds": [
+            "llm-basics"
+          ]
+        },
+        {
+          "stageOrder": 2,
+          "stage": "核心层",
+          "stageEn": "Core",
+          "nodeIds": [
+            "prompt-engineering",
+            "rag-architecture"
+          ]
+        },
+        {
+          "stageOrder": 3,
+          "stage": "工程层",
+          "stageEn": "Engineering",
+          "nodeIds": [
+            "agent-loop",
+            "agent-memory"
+          ]
+        },
+        {
+          "stageOrder": 4,
+          "stage": "验证层",
+          "stageEn": "Verification",
+          "nodeIds": [
+            "eval-observability"
+          ]
+        }
+      ],
+      "nodes": [
+        {
+          "id": "llm-basics",
+          "trackId": "ai-agent",
+          "dirName": "llm-basics",
+          "indexLabel": "01",
+          "title": "底层原理与推理机制",
+          "titleEn": "LLM Inference Mechanics",
+          "stage": "基础层",
+          "stageEn": "Foundations",
+          "stageOrder": 1,
+          "order": 1,
+          "prereqs": [],
+          "dependents": [
+            "prompt-engineering",
+            "rag-architecture"
+          ],
+          "rawStatus": "mastered",
+          "computedStatus": "mastered",
+          "deliverable": "能定量估算显存占用与 KV Cache 瓶颈，并基于 Roofline 定位推理延迟瓶颈",
+          "href": "/notes/ai-agent/llm-basics/",
+          "noteCount": 3,
+          "notes": [
+            {
+              "fileName": "index.md",
+              "slug": "index",
+              "title": "主笔记",
+              "isIndex": true,
+              "href": "/notes/ai-agent/llm-basics/",
+              "entryId": "ai-agent/llm-basics"
+            },
+            {
+              "fileName": "kv-cache.md",
+              "slug": "kv-cache",
+              "title": "KV Cache 显存推导",
+              "isIndex": false,
+              "href": "/notes/ai-agent/llm-basics/kv-cache/",
+              "entryId": "ai-agent/llm-basics/kv-cache"
+            },
+            {
+              "fileName": "memory-math.md",
+              "slug": "memory-math",
+              "title": "显存与带宽速算清单",
+              "isIndex": false,
+              "href": "/notes/ai-agent/llm-basics/memory-math/",
+              "entryId": "ai-agent/llm-basics/memory-math"
+            }
+          ]
+        },
+        {
+          "id": "prompt-engineering",
+          "trackId": "ai-agent",
+          "dirName": "prompt-engineering",
+          "indexLabel": "02",
+          "title": "提示工程与结构化输出",
+          "titleEn": "Prompting & Structured Output",
+          "stage": "核心层",
+          "stageEn": "Core",
+          "stageOrder": 2,
+          "order": 1,
+          "prereqs": [
+            "llm-basics"
+          ],
+          "dependents": [
+            "rag-architecture",
+            "agent-loop"
+          ],
+          "rawStatus": "mastered",
+          "computedStatus": "mastered",
+          "deliverable": "设计具备 Schema 校验与自动重试的稳定抽取管线",
+          "href": "/notes/ai-agent/prompt-engineering/",
+          "noteCount": 2,
+          "notes": [
+            {
+              "fileName": "index.md",
+              "slug": "index",
+              "title": "主笔记",
+              "isIndex": true,
+              "href": "/notes/ai-agent/prompt-engineering/",
+              "entryId": "ai-agent/prompt-engineering"
+            },
+            {
+              "fileName": "structured-output.md",
+              "slug": "structured-output",
+              "title": "Schema 校验与重试模式",
+              "isIndex": false,
+              "href": "/notes/ai-agent/prompt-engineering/structured-output/",
+              "entryId": "ai-agent/prompt-engineering/structured-output"
+            }
+          ]
+        },
+        {
+          "id": "rag-architecture",
+          "trackId": "ai-agent",
+          "dirName": "rag-architecture",
+          "indexLabel": "03",
+          "title": "上下文与检索增强 RAG",
+          "titleEn": "Context & RAG Architecture",
+          "stage": "核心层",
+          "stageEn": "Core",
+          "stageOrder": 2,
+          "order": 2,
+          "prereqs": [
+            "llm-basics",
+            "prompt-engineering"
+          ],
+          "dependents": [
+            "agent-memory"
+          ],
+          "rawStatus": "learning",
+          "computedStatus": "learning",
+          "deliverable": "搭建混合检索 + 重排管线并在 50 题评测集上达到 Recall@5 >= 0.88",
+          "href": "/notes/ai-agent/rag-architecture/",
+          "noteCount": 3,
+          "notes": [
+            {
+              "fileName": "index.md",
+              "slug": "index",
+              "title": "主笔记",
+              "isIndex": true,
+              "href": "/notes/ai-agent/rag-architecture/",
+              "entryId": "ai-agent/rag-architecture"
+            },
+            {
+              "fileName": "chunking-retrieval.md",
+              "slug": "chunking-retrieval",
+              "title": "切片策略与混合召回",
+              "isIndex": false,
+              "href": "/notes/ai-agent/rag-architecture/chunking-retrieval/",
+              "entryId": "ai-agent/rag-architecture/chunking-retrieval"
+            },
+            {
+              "fileName": "reranking.md",
+              "slug": "reranking",
+              "title": "Cross-Encoder 重排笔记",
+              "isIndex": false,
+              "href": "/notes/ai-agent/rag-architecture/reranking/",
+              "entryId": "ai-agent/rag-architecture/reranking"
+            }
+          ]
+        },
+        {
+          "id": "agent-loop",
+          "trackId": "ai-agent",
+          "dirName": "agent-loop",
+          "indexLabel": "04",
+          "title": "Agent 执行循环与状态机",
+          "titleEn": "Agent Loop & State Machine",
+          "stage": "工程层",
+          "stageEn": "Engineering",
+          "stageOrder": 3,
+          "order": 1,
+          "prereqs": [
+            "prompt-engineering"
+          ],
+          "dependents": [
+            "agent-memory",
+            "eval-observability"
+          ],
+          "rawStatus": "todo",
+          "computedStatus": "unlocked",
+          "deliverable": "不依赖框架手写最小 ReAct 循环并跑通带超时与回退的工具调用",
+          "href": "/notes/ai-agent/agent-loop/",
+          "noteCount": 2,
+          "notes": [
+            {
+              "fileName": "index.md",
+              "slug": "index",
+              "title": "主笔记",
+              "isIndex": true,
+              "href": "/notes/ai-agent/agent-loop/",
+              "entryId": "ai-agent/agent-loop"
+            },
+            {
+              "fileName": "tool-guardrails.md",
+              "slug": "tool-guardrails",
+              "title": "工具权限边界与熔断设计",
+              "isIndex": false,
+              "href": "/notes/ai-agent/agent-loop/tool-guardrails/",
+              "entryId": "ai-agent/agent-loop/tool-guardrails"
+            }
+          ]
+        },
+        {
+          "id": "agent-memory",
+          "trackId": "ai-agent",
+          "dirName": "agent-memory",
+          "indexLabel": "05",
+          "title": "记忆、状态与多步规划",
+          "titleEn": "Memory & Multi-Step Planning",
+          "stage": "工程层",
+          "stageEn": "Engineering",
+          "stageOrder": 3,
+          "order": 2,
+          "prereqs": [
+            "rag-architecture",
+            "agent-loop"
+          ],
+          "dependents": [
+            "eval-observability"
+          ],
+          "rawStatus": "todo",
+          "computedStatus": "locked",
+          "deliverable": "构建支持跨会话状态持久化与上下文压缩的长程任务执行器",
+          "href": "/notes/ai-agent/agent-memory/",
+          "noteCount": 1,
+          "notes": [
+            {
+              "fileName": "index.md",
+              "slug": "index",
+              "title": "主笔记",
+              "isIndex": true,
+              "href": "/notes/ai-agent/agent-memory/",
+              "entryId": "ai-agent/agent-memory"
+            }
+          ]
+        },
+        {
+          "id": "eval-observability",
+          "trackId": "ai-agent",
+          "dirName": "eval-observability",
+          "indexLabel": "06",
+          "title": "评测体系与生产观测",
+          "titleEn": "Evaluation & Observability",
+          "stage": "验证层",
+          "stageEn": "Verification",
+          "stageOrder": 4,
+          "order": 1,
+          "prereqs": [
+            "agent-loop",
+            "agent-memory"
+          ],
+          "dependents": [],
+          "rawStatus": "todo",
+          "computedStatus": "locked",
+          "deliverable": "建立全链路 Trace 采集与自动化回归评测门禁（CI 阻断退化）",
+          "href": "/notes/ai-agent/eval-observability/",
+          "noteCount": 1,
+          "notes": [
+            {
+              "fileName": "index.md",
+              "slug": "index",
+              "title": "主笔记",
+              "isIndex": true,
+              "href": "/notes/ai-agent/eval-observability/",
+              "entryId": "ai-agent/eval-observability"
+            }
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "id": "llm-basics->prompt-engineering",
+          "from": "llm-basics",
+          "to": "prompt-engineering",
+          "kind": "cross-row"
+        },
+        {
+          "id": "llm-basics->rag-architecture",
+          "from": "llm-basics",
+          "to": "rag-architecture",
+          "kind": "cross-row"
+        },
+        {
+          "id": "prompt-engineering->rag-architecture",
+          "from": "prompt-engineering",
+          "to": "rag-architecture",
+          "kind": "same-row"
+        },
+        {
+          "id": "prompt-engineering->agent-loop",
+          "from": "prompt-engineering",
+          "to": "agent-loop",
+          "kind": "cross-row"
+        },
+        {
+          "id": "rag-architecture->agent-memory",
+          "from": "rag-architecture",
+          "to": "agent-memory",
+          "kind": "cross-row"
+        },
+        {
+          "id": "agent-loop->agent-memory",
+          "from": "agent-loop",
+          "to": "agent-memory",
+          "kind": "same-row"
+        },
+        {
+          "id": "agent-loop->eval-observability",
+          "from": "agent-loop",
+          "to": "eval-observability",
+          "kind": "cross-row"
+        },
+        {
+          "id": "agent-memory->eval-observability",
+          "from": "agent-memory",
+          "to": "eval-observability",
+          "kind": "cross-row"
+        }
+      ],
+      "summary": {
+        "totalNodes": 6,
+        "totalEdges": 8,
+        "totalNotes": 12,
+        "counts": {
+          "mastered": 2,
+          "learning": 1,
+          "unlocked": 1,
+          "locked": 2
+        }
+      }
+    },
+    {
+      "id": "systems-lab",
+      "title": {
+        "en": "Systems & Performance",
+        "zhCN": "底层系统与性能"
+      },
+      "description": {
+        "en": "Cache hierarchy, lock-free concurrency primitives, and Linux eBPF performance profiling.",
+        "zhCN": "贴近硬件与内核的另一条支线：缓存局部性、并发内存序与 Linux eBPF 性能剖析。"
+      },
+      "order": 2,
+      "href": "/notes/systems-lab/",
+      "topoOrder": [
+        "memory-hierarchy",
+        "concurrency-primitives",
+        "ebpf-observability"
+      ],
+      "stages": [
+        {
+          "stageOrder": 1,
+          "stage": "硬件层",
+          "stageEn": "Hardware",
+          "nodeIds": [
+            "memory-hierarchy"
+          ]
+        },
+        {
+          "stageOrder": 2,
+          "stage": "系统工程层",
+          "stageEn": "Systems",
+          "nodeIds": [
+            "concurrency-primitives",
+            "ebpf-observability"
+          ]
+        }
+      ],
+      "nodes": [
+        {
+          "id": "memory-hierarchy",
+          "trackId": "systems-lab",
+          "dirName": "memory-hierarchy",
+          "indexLabel": "01",
+          "title": "CPU 缓存层次与局部性",
+          "titleEn": "CPU Cache Hierarchy",
+          "stage": "硬件层",
+          "stageEn": "Hardware",
+          "stageOrder": 1,
+          "order": 1,
+          "prereqs": [],
+          "dependents": [
+            "concurrency-primitives",
+            "ebpf-observability"
+          ],
+          "rawStatus": "mastered",
+          "computedStatus": "mastered",
+          "deliverable": "复现矩阵行/列遍历与伪共享（False Sharing）基准实验并给出 L1d Miss 量化对比",
+          "href": "/notes/systems-lab/memory-hierarchy/",
+          "noteCount": 2,
+          "notes": [
+            {
+              "fileName": "index.md",
+              "slug": "index",
+              "title": "主笔记",
+              "isIndex": true,
+              "href": "/notes/systems-lab/memory-hierarchy/",
+              "entryId": "systems-lab/memory-hierarchy"
+            },
+            {
+              "fileName": "cache-lines.md",
+              "slug": "cache-lines",
+              "title": "Cache Line 与伪共享分析",
+              "isIndex": false,
+              "href": "/notes/systems-lab/memory-hierarchy/cache-lines/",
+              "entryId": "systems-lab/memory-hierarchy/cache-lines"
+            }
+          ]
+        },
+        {
+          "id": "concurrency-primitives",
+          "trackId": "systems-lab",
+          "dirName": "concurrency-primitives",
+          "indexLabel": "02",
+          "title": "并发原语与内存序模型",
+          "titleEn": "Concurrency & Memory Ordering",
+          "stage": "系统工程层",
+          "stageEn": "Systems",
+          "stageOrder": 2,
+          "order": 1,
+          "prereqs": [
+            "memory-hierarchy"
+          ],
+          "dependents": [],
+          "rawStatus": "learning",
+          "computedStatus": "learning",
+          "deliverable": "实现单生产者单消费者（SPSC）无锁环形队列并通过 Acquire/Release 内存序验证",
+          "href": "/notes/systems-lab/concurrency-primitives/",
+          "noteCount": 1,
+          "notes": [
+            {
+              "fileName": "index.md",
+              "slug": "index",
+              "title": "主笔记",
+              "isIndex": true,
+              "href": "/notes/systems-lab/concurrency-primitives/",
+              "entryId": "systems-lab/concurrency-primitives"
+            }
+          ]
+        },
+        {
+          "id": "ebpf-observability",
+          "trackId": "systems-lab",
+          "dirName": "ebpf-observability",
+          "indexLabel": "03",
+          "title": "Linux Perf 与 eBPF 性能剖析",
+          "titleEn": "Linux Perf & eBPF Profiling",
+          "stage": "系统工程层",
+          "stageEn": "Systems",
+          "stageOrder": 2,
+          "order": 2,
+          "prereqs": [
+            "memory-hierarchy"
+          ],
+          "dependents": [],
+          "rawStatus": "todo",
+          "computedStatus": "unlocked",
+          "deliverable": "生成 CPU On/Off-CPU 火焰图并编写最小 eBPF 延迟直方图脚本定位尾延迟",
+          "href": "/notes/systems-lab/ebpf-observability/",
+          "noteCount": 1,
+          "notes": [
+            {
+              "fileName": "index.md",
+              "slug": "index",
+              "title": "主笔记",
+              "isIndex": true,
+              "href": "/notes/systems-lab/ebpf-observability/",
+              "entryId": "systems-lab/ebpf-observability"
+            }
+          ]
+        }
+      ],
+      "edges": [
+        {
+          "id": "memory-hierarchy->concurrency-primitives",
+          "from": "memory-hierarchy",
+          "to": "concurrency-primitives",
+          "kind": "cross-row"
+        },
+        {
+          "id": "memory-hierarchy->ebpf-observability",
+          "from": "memory-hierarchy",
+          "to": "ebpf-observability",
+          "kind": "cross-row"
+        }
+      ],
+      "summary": {
+        "totalNodes": 3,
+        "totalEdges": 2,
+        "totalNotes": 4,
+        "counts": {
+          "mastered": 1,
+          "learning": 1,
+          "unlocked": 1,
+          "locked": 0
+        }
+      }
+    }
+  ]
+}

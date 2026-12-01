@@ -29,7 +29,7 @@ const repositoryZip = `${resources.repository.htmlUrl}/archive/refs/heads/${reso
       <p class="course-library__eyebrow">
         <i aria-hidden="true"></i>
         <span class="lang-copy lang-copy--en">Open resource · Fudan University</span>
-        <span class="lang-copy lang-copy--zh">开放资料 · 复旦大学</span>
+        <span class="lang-copy lang-copy--zh">复旦大学 · 开放课程资料</span>
       </p>
       <h2>
         <span class="lang-copy lang-copy--en">FDU Course Resources</span>
@@ -37,13 +37,13 @@ const repositoryZip = `${resources.repository.htmlUrl}/archive/refs/heads/${reso
       </h2>
       <p class="course-library__intro">
         <span class="lang-copy lang-copy--en">Notes, slides, exercises, and references arranged by course—open a drawer and take what you need.</span>
-        <span class="lang-copy lang-copy--zh">按课程整理笔记、课件、习题与参考资料——打开一格星屉，下载你需要的内容。</span>
+        <span class="lang-copy lang-copy--zh">历年整理的课程笔记、课件、习题与参考书目，分门别类，随取随用。</span>
       </p>
     </div>
     <div class="course-library__stats" aria-label="Resource statistics">
       <span><strong>{resources.totals.courses}</strong><small class="lang-copy lang-copy--en">courses</small><small class="lang-copy lang-copy--zh">门课程</small></span>
       <span><strong>{resources.totals.files}</strong><small class="lang-copy lang-copy--en">files</small><small class="lang-copy lang-copy--zh">份资料</small></span>
-      <span><strong>{formatBytes(resources.totals.bytes)}</strong><small class="lang-copy lang-copy--en">in orbit</small><small class="lang-copy lang-copy--zh">资源总量</small></span>
+      <span><strong>{formatBytes(resources.totals.bytes)}</strong><small class="lang-copy lang-copy--en">in orbit</small><small class="lang-copy lang-copy--zh">资料总量</small></span>
     </div>
   </header>
 
@@ -52,21 +52,21 @@ const repositoryZip = `${resources.repository.htmlUrl}/archive/refs/heads/${reso
       <span class="disclosure-copy disclosure-copy--closed">
         <b>
           <span class="lang-copy lang-copy--en">Browse course resources</span>
-          <span class="lang-copy lang-copy--zh">浏览课程资料</span>
+          <span class="lang-copy lang-copy--zh">翻阅资料目录</span>
         </b>
         <small>
           <span class="lang-copy lang-copy--en">Open the searchable course and download list</span>
-          <span class="lang-copy lang-copy--zh">展开可搜索的课程与下载列表</span>
+          <span class="lang-copy lang-copy--zh">按课程检索，或直接下载所需文档</span>
         </small>
       </span>
       <span class="disclosure-copy disclosure-copy--open">
         <b>
           <span class="lang-copy lang-copy--en">Hide resource list</span>
-          <span class="lang-copy lang-copy--zh">收起资料列表</span>
+          <span class="lang-copy lang-copy--zh">收起资料目录</span>
         </b>
         <small>
           <span class="lang-copy lang-copy--en">Keep the project overview compact</span>
-          <span class="lang-copy lang-copy--zh">收起后为其他项目留出空间</span>
+          <span class="lang-copy lang-copy--zh">合上目录，留出整洁的阅读空间</span>
         </small>
       </span>
       <span class="disclosure-preview" aria-hidden="true">
@@ -201,20 +201,20 @@ const repositoryZip = `${resources.repository.htmlUrl}/archive/refs/heads/${reso
       ))}
       <div class="resource-empty" data-resource-empty hidden>
         <span aria-hidden="true">✦</span>
-        <p class="lang-copy lang-copy--en">No files found in this constellation.</p>
-        <p class="lang-copy lang-copy--zh">这片星图中没有找到匹配的资料。</p>
+        <p class="lang-copy lang-copy--en">No matching course files found.</p>
+        <p class="lang-copy lang-copy--zh">未找到匹配的课程资料。</p>
       </div>
     </section>
   </div>
 
   <footer class="course-library__footer">
     <span>
-      <span class="lang-copy lang-copy--en">Snapshot updated</span>
-      <span class="lang-copy lang-copy--zh">资源快照更新于</span>
+      <span class="lang-copy lang-copy--en">Last synced</span>
+      <span class="lang-copy lang-copy--zh">最近同步于</span>
       <time datetime={resources.generatedAt}>{new Date(resources.generatedAt).toLocaleDateString('en-CA')}</time>
     </span>
-    <span class="lang-copy lang-copy--en">Files are served directly from GitHub.</span>
-    <span class="lang-copy lang-copy--zh">所有文件均由 GitHub 直接提供。</span>
+    <span class="lang-copy lang-copy--en">Hosted directly on GitHub.</span>
+    <span class="lang-copy lang-copy--zh">所有文件托管于 GitHub 公开仓库。</span>
   </footer>
     </div>
   </details>
@@ -284,6 +284,27 @@ const repositoryZip = `${resources.repository.htmlUrl}/archive/refs/heads/${reso
     font-weight: 460;
     line-height: 0.98;
     letter-spacing: -0.035em;
+  }
+
+  :global(html[data-locale='zh-CN']) .course-library__header h2 {
+    font-family: var(--zh-serif);
+    font-size: clamp(32px, 3.8vw, 48px);
+    font-weight: 500;
+    line-height: 1.18;
+    letter-spacing: -0.01em;
+  }
+
+  :global(html[data-locale='zh-CN']) .disclosure-copy b {
+    font-family: var(--zh-serif);
+    font-size: 19px;
+    font-weight: 500;
+  }
+
+  :global(html[data-locale='zh-CN']) .course-panel__heading h4 {
+    font-family: var(--zh-serif);
+    font-size: 26px;
+    font-weight: 500;
+    line-height: 1.25;
   }
 
   .course-library__intro {

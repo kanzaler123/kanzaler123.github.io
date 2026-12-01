@@ -9,9 +9,11 @@
   --frost: #f4f4ff;
   --ink: #11164f;
   --warm: #ffd1bd;
-  --display: 'Cormorant Garamond Variable', 'Times New Roman', serif;
-  --body: 'Ysabeau Variable', 'Trebuchet MS', sans-serif;
-  --zh: 'ZCOOL XiaoWei', 'KaiTi', serif;
+  --display: 'Cormorant Garamond Variable', 'Noto Serif SC', Georgia, serif;
+  --body: 'Ysabeau Variable', 'Noto Sans SC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', system-ui, sans-serif;
+  --zh-serif: 'Noto Serif SC', 'Source Han Serif SC', 'Songti SC', Georgia, serif;
+  --zh-sans: 'Noto Sans SC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', system-ui, sans-serif;
+  --zh: var(--zh-serif);
   --header-height: 52px;
   --parallax-x: 0px;
   --parallax-y: 0px;
@@ -47,7 +49,36 @@ body {
 }
 
 html[data-locale='zh-CN'] body {
-  font-family: var(--zh);
+  font-family: var(--zh-sans);
+  font-size: 15.5px;
+  line-height: 1.72;
+  letter-spacing: 0.01em;
+}
+
+html[data-locale='zh-CN'] .entry-tagline,
+html[data-locale='zh-CN'] .writing-heading h2,
+html[data-locale='zh-CN'] .about-copy h2,
+html[data-locale='zh-CN'] .shelf-card h3,
+html[data-locale='zh-CN'] .note-card h3 {
+  font-family: var(--zh-serif);
+  font-weight: 500;
+  letter-spacing: -0.01em;
+}
+
+html[data-locale='zh-CN'] .writing-heading h2,
+html[data-locale='zh-CN'] .about-copy h2 {
+  font-size: clamp(32px, 3.6vw, 48px);
+  line-height: 1.18;
+}
+
+html[data-locale='zh-CN'] .shelf-card h3 {
+  font-size: 22px;
+  line-height: 1.3;
+}
+
+html[data-locale='zh-CN'] .entry-tagline {
+  font-size: clamp(16px, 1.35vw, 19px);
+  line-height: 1.55;
 }
 
 button,

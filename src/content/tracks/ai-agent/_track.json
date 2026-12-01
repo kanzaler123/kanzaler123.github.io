@@ -1,0 +1,11 @@
+{
+  "title": {
+    "en": "AI Agent Engineering",
+    "zhCN": "AI Agent 工程"
+  },
+  "description": {
+    "en": "From LLM inference mechanics and structured prompting to RAG, agent execution loops, memory, and evaluation.",
+    "zhCN": "从大模型推理的底层机制出发，沿结构化提示、检索增强、状态机循环与评测体系一路铺展。"
+  },
+  "order": 1
+}

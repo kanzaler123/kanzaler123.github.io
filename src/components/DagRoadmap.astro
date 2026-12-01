@@ -1,0 +1,622 @@
+---
+import { STATUS_LABELS, STATUS_ORDER, type DagTrack } from '../types/dag';
+
+interface Props {
+  track: DagTrack;
+  allTracks: DagTrack[];
+}
+
+const { track, allTracks } = Astro.props;
+
+const nodesById = new Map(track.nodes.map((node) => [node.id, node]));
+const rows = track.stages.map((stageGroup) => ({
+  stageOrder: stageGroup.stageOrder,
+  nodes: stageGroup.nodeIds
+    .map((id) => nodesById.get(id))
+    .filter((n): n is NonNullable<typeof n> => Boolean(n)),
+}));
+
+const activeCount = track.summary.counts.learning + track.summary.counts.unlocked;
+---
+
+<section
+  class="dag-page"
+  data-dag-roadmap
+  data-dag-edges={JSON.stringify(track.edges.map(({ id, from, to }) => ({ id, from, to })))}
+>
+  <div class="dag-aura" aria-hidden="true"></div>
+
+  <header class="dag-header">
+    <div class="dag-header__copy">
+      <p class="dag-kicker">
+        <span class="lang-copy lang-copy--en">Learning Map · DAG</span>
+        <span class="lang-copy lang-copy--zh">知识脉络 · 学习路线</span>
+      </p>
+      <h1 class="dag-title">
+        <span class="lang-copy lang-copy--en">{track.title.en}</span>
+        <span class="lang-copy lang-copy--zh">{track.title.zhCN}</span>
+      </h1>
+      <p class="dag-desc">
+        <span class="lang-copy lang-copy--en">{track.description.en}</span>
+        <span class="lang-copy lang-copy--zh">{track.description.zhCN}</span>
+      </p>
+    </div>
+
+    <div class="dag-controls">
+      {allTracks.length > 1 && (
+        <nav class="dag-track-tabs" aria-label="Learning tracks">
+          {allTracks.map((item) => (
+            <a
+              href={item.href}
+              class:list={['dag-track-tab', { 'is-active': item.id === track.id }]}
+              aria-current={item.id === track.id ? 'page' : undefined}
+            >
+              <span class="lang-copy lang-copy--en">{item.title.en}</span>
+              <span class="lang-copy lang-copy--zh">{item.title.zhCN}</span>
+            </a>
+          ))}
+        </nav>
+      )}
+
+      <div class="dag-filter" role="group" aria-label="Filter nodes">
+        <button
+          type="button"
+          class="dag-filter-btn is-active"
+          data-dag-filter="all"
+          aria-pressed="true"
+        >
+          <span class="lang-copy lang-copy--en">All</span>
+          <span class="lang-copy lang-copy--zh">全部</span>
+        </button>
+        <span class="dag-filter-sep" aria-hidden="true">/</span>
+        <button
+          type="button"
+          class="dag-filter-btn"
+          data-dag-filter="active"
+          aria-pressed="false"
+        >
+          <span class="lang-copy lang-copy--en">Active ({activeCount})</span>
+          <span class="lang-copy lang-copy--zh">仅看进行中与已解锁 ({activeCount})</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <div class="dag-stage-wrap">
+    <div class="dag-stage" data-dag-stage>
+      <svg class="dag-svg" data-dag-svg aria-hidden="true">
+        <defs>
+          <marker
+            id="star-arrow-upstream"
+            viewBox="0 0 8 8"
+            refX="7"
+            refY="4"
+            markerWidth="7"
+            markerHeight="7"
+            markerUnits="userSpaceOnUse"
+            orient="auto"
+          >
+            <path d="M 0.8 1.2 L 7.2 4 L 0.8 6.8 L 2.2 4 Z" fill="#b8adff" />
+          </marker>
+          <marker
+            id="star-arrow-primary"
+            viewBox="0 0 8 8"
+            refX="7"
+            refY="4"
+            markerWidth="6.5"
+            markerHeight="6.5"
+            markerUnits="userSpaceOnUse"
+            orient="auto"
+          >
+            <path d="M 0.8 1.2 L 7.2 4 L 0.8 6.8 L 2.2 4 Z" fill="rgba(201, 197, 255, 0.56)" />
+          </marker>
+          <marker
+            id="star-arrow-muted"
+            viewBox="0 0 8 8"
+            refX="7"
+            refY="4"
+            markerWidth="6"
+            markerHeight="6"
+            markerUnits="userSpaceOnUse"
+            orient="auto"
+          >
+            <path d="M 0.8 1.3 L 7.0 4 L 0.8 6.7 L 2.1 4 Z" fill="rgba(191, 193, 255, 0.22)" />
+          </marker>
+        </defs>
+        <g data-dag-edge-group></g>
+      </svg>
+
+      <div class="dag-rows">
+        {rows.map((row) => (
+          <div class="dag-row" data-dag-row>
+            {row.nodes.map((node) => (
+              <div
+                class="dag-slot"
+                data-dag-slot
+                data-node-id={node.id}
+                data-stage-order={node.stageOrder}
+                data-status={node.computedStatus}
+                data-tier={node.computedStatus === 'locked' ? 'muted' : 'normal'}
+                data-prereqs={node.prereqs.join(',')}
+                data-dependents={node.dependents.join(',')}
+              >
+                <a href={node.href} class="dag-card">
+                  <div class="dag-card__meta">
+                    <span class="dag-card__stage">
+                      {node.indexLabel} ·{' '}
+                      <span class="lang-copy lang-copy--en">{node.stageEn}</span>
+                      <span class="lang-copy lang-copy--zh">{node.stage}</span>
+                    </span>
+                    <span class="dag-card__status">
+                      <i class={`star-dot star-dot--${node.computedStatus}`} aria-hidden="true"></i>
+                      <span class="lang-copy lang-copy--en">
+                        {STATUS_LABELS[node.computedStatus].en}
+                      </span>
+                      <span class="lang-copy lang-copy--zh">
+                        {STATUS_LABELS[node.computedStatus].zhCN}
+                      </span>
+                    </span>
+                  </div>
+
+                  <h2 class="dag-card__title">
+                    <span class="lang-copy lang-copy--en">{node.titleEn}</span>
+                    <span class="lang-copy lang-copy--zh">{node.title}</span>
+                  </h2>
+
+                  <div class="dag-card__foot">
+                    <span>
+                      <span class="lang-copy lang-copy--en">
+                        {node.noteCount} {node.noteCount === 1 ? 'note' : 'notes'}
+                      </span>
+                      <span class="lang-copy lang-copy--zh">{node.noteCount} 篇笔记</span>
+                    </span>
+                    <span class="dag-card__arrow" aria-hidden="true">↗</span>
+                  </div>
+                </a>
+              </div>
+            ))}
+          </div>
+        ))}
+      </div>
+    </div>
+
+    <div class="dag-empty" data-dag-empty hidden>
+      <p>
+        <span class="lang-copy lang-copy--en">No active nodes in this track right now.</span>
+        <span class="lang-copy lang-copy--zh">当前路线下暂无“学习中”或“已解锁”节点。</span>
+      </p>
+      <button type="button" class="project-link" data-dag-reset>
+        <span class="lang-copy lang-copy--en">Show all nodes</span>
+        <span class="lang-copy lang-copy--zh">查看全部节点</span>
+      </button>
+    </div>
+  </div>
+
+  <footer class="dag-legend">
+    <div class="dag-legend__items">
+      {STATUS_ORDER.map((status) => (
+        <span class="dag-legend__item">
+          <i class={`star-dot star-dot--${status}`} aria-hidden="true"></i>
+          <span class="lang-copy lang-copy--en">{STATUS_LABELS[status].en}</span>
+          <span class="lang-copy lang-copy--zh">{STATUS_LABELS[status].zhCN}</span>
+        </span>
+      ))}
+    </div>
+    <span class="dag-legend__hint">
+      <span class="lang-copy lang-copy--en">Hover to trace prerequisites · Click to read</span>
+      <span class="lang-copy lang-copy--zh">悬停点亮前置脉络 · 点击进入单栏阅读</span>
+    </span>
+  </footer>
+</section>
+
+<script>
+  import '../scripts/dag-roadmap';
+</script>
+
+<style>
+  .dag-page {
+    position: relative;
+    width: min(1180px, calc(100% - 48px));
+    margin: 0 auto;
+    padding: 98px 0 36px;
+    overflow-x: clip;
+  }
+
+  .dag-aura {
+    position: absolute;
+    z-index: -1;
+    top: 84px;
+    left: 50%;
+    width: min(860px, 95vw);
+    height: 460px;
+    transform: translateX(-50%);
+    background: radial-gradient(
+      ellipse,
+      rgba(95, 114, 255, 0.16) 0%,
+      rgba(146, 125, 255, 0.06) 44%,
+      transparent 74%
+    );
+    filter: blur(28px);
+    pointer-events: none;
+  }
+
+  .dag-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 18px 40px;
+    padding-bottom: 20px;
+    border-bottom: 1px solid rgba(185, 188, 255, 0.12);
+  }
+
+  .dag-header__copy {
+    flex: 1 1 420px;
+    min-width: 0;
+  }
+
+  .dag-kicker {
+    margin: 0 0 8px;
+    color: #b9b6f2;
+    font-size: 12px;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+  }
+
+  .dag-title {
+    margin: 0;
+    font-family: var(--display);
+    font-size: clamp(36px, 4.4vw, 56px);
+    font-weight: 480;
+    line-height: 1.04;
+    letter-spacing: -0.015em;
+    color: var(--frost);
+  }
+
+  :global(html[data-locale='zh-CN']) .dag-title {
+    font-family: var(--zh-serif);
+    font-size: clamp(30px, 3.4vw, 42px);
+    font-weight: 500;
+    line-height: 1.2;
+  }
+
+  .dag-desc {
+    max-width: 580px;
+    margin: 12px 0 0;
+    color: rgba(230, 231, 255, 0.68);
+    font-size: 15.5px;
+    line-height: 1.6;
+  }
+
+  .dag-controls {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 14px;
+  }
+
+  .dag-track-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 22px;
+  }
+
+  .dag-track-tab {
+    position: relative;
+    padding: 4px 0 8px;
+    color: rgba(230, 231, 255, 0.6);
+    font-size: 14.5px;
+    transition: color 180ms ease;
+  }
+
+  .dag-track-tab::after {
+    content: '';
+    position: absolute;
+    left: 50%;
+    bottom: 0;
+    width: 0;
+    height: 1.5px;
+    background: #fff;
+    box-shadow: 0 0 10px rgba(176, 168, 255, 0.9);
+    transform: translateX(-50%);
+    transition: width 200ms ease;
+  }
+
+  .dag-track-tab:hover,
+  .dag-track-tab.is-active {
+    color: #fff;
+  }
+
+  .dag-track-tab.is-active::after {
+    width: 100%;
+  }
+
+  .dag-filter {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    color: rgba(205, 209, 245, 0.56);
+  }
+
+  .dag-filter-btn {
+    border: 0;
+    padding: 2px 0;
+    background: transparent;
+    color: rgba(205, 209, 245, 0.58);
+    cursor: pointer;
+    transition: color 160ms ease;
+  }
+
+  .dag-filter-btn:hover,
+  .dag-filter-btn.is-active {
+    color: var(--frost);
+  }
+
+  .dag-filter-sep {
+    opacity: 0.35;
+  }
+
+  .dag-stage-wrap {
+    padding: 28px 0 24px;
+    overflow-x: visible;
+  }
+
+  .dag-stage {
+    position: relative;
+    width: 100%;
+    margin: 0 auto;
+  }
+
+  .dag-svg {
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    overflow: visible;
+  }
+
+  :global(.dag-edge) {
+    transition: stroke 180ms ease, opacity 180ms ease, stroke-width 180ms ease;
+  }
+
+  :global(.dag-edge[data-edge-tier='upstream']) {
+    stroke: #b8adff;
+    stroke-width: 1.5;
+    stroke-dasharray: 5 4;
+    opacity: 0.95;
+  }
+
+  :global(.dag-edge[data-edge-tier='primary']) {
+    stroke: rgba(201, 197, 255, 0.45);
+    stroke-width: 1.25;
+    stroke-dasharray: 4 4;
+    opacity: 0.92;
+  }
+
+  :global(.dag-edge[data-edge-tier='muted']) {
+    stroke: rgba(191, 193, 255, 0.22);
+    stroke-width: 1;
+    stroke-dasharray: 2 4;
+    opacity: 0.55;
+  }
+
+  .dag-rows {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 38px;
+  }
+
+  .dag-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 32px 64px;
+    width: 100%;
+  }
+
+  .dag-row[hidden],
+  .dag-slot[hidden] {
+    display: none;
+  }
+
+  .dag-slot {
+    width: 244px;
+    flex-shrink: 0;
+  }
+
+  .dag-card {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    min-height: 88px;
+    padding: 13px 16px;
+    border-radius: 16px;
+    border: 1px solid rgba(191, 193, 255, 0.2);
+    background: rgba(13, 16, 79, 0.46);
+    backdrop-filter: blur(8px);
+    transition:
+      border-color 180ms ease,
+      background-color 180ms ease,
+      box-shadow 180ms ease,
+      opacity 180ms ease;
+  }
+
+  .dag-slot[data-tier='normal'] .dag-card {
+    border-color: rgba(191, 193, 255, 0.24);
+    background: rgba(13, 16, 79, 0.5);
+    opacity: 1;
+  }
+
+  .dag-slot[data-tier='normal'] .dag-card:hover {
+    border-color: rgba(184, 173, 255, 0.72);
+    background: rgba(20, 25, 102, 0.64);
+    box-shadow: 0 12px 32px rgba(2, 4, 38, 0.45), 0 0 22px rgba(146, 125, 255, 0.16);
+  }
+
+  .dag-slot[data-tier='focus'] .dag-card {
+    border-color: rgba(184, 173, 255, 0.92);
+    background: rgba(31, 36, 126, 0.68);
+    box-shadow: 0 0 28px rgba(146, 125, 255, 0.24);
+    opacity: 1;
+  }
+
+  .dag-slot[data-tier='muted'] .dag-card {
+    border-color: rgba(191, 193, 255, 0.12);
+    background: rgba(9, 12, 58, 0.34);
+    opacity: 0.34;
+  }
+
+  .dag-slot[data-tier='muted'] .dag-card:hover {
+    opacity: 0.78;
+    border-color: rgba(191, 193, 255, 0.36);
+  }
+
+  .dag-card__meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11.5px;
+    line-height: 1.2;
+    letter-spacing: 0.04em;
+  }
+
+  .dag-card__stage {
+    color: #b9b6f2;
+    opacity: 0.85;
+  }
+
+  .dag-card__status {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    color: rgba(230, 231, 255, 0.72);
+  }
+
+  .dag-card__title {
+    margin: 9px 0 7px;
+    font-family: var(--body);
+    font-size: 15.5px;
+    font-weight: 600;
+    line-height: 1.3;
+    color: var(--frost);
+    text-align: center;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  :global(html[data-locale='zh-CN']) .dag-card__title {
+    font-family: var(--zh-sans);
+    font-weight: 500;
+    font-size: 14.5px;
+    letter-spacing: 0.01em;
+  }
+
+  .dag-card__foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11.5px;
+    color: rgba(205, 209, 245, 0.52);
+  }
+
+  .dag-card__arrow {
+    opacity: 0.45;
+    transition: opacity 160ms ease, transform 160ms ease;
+  }
+
+  .dag-card:hover .dag-card__arrow {
+    opacity: 1;
+    color: var(--lavender-200);
+    transform: translate(1px, -1px);
+  }
+
+  .dag-empty {
+    padding: 56px 20px;
+    text-align: center;
+    color: rgba(230, 231, 255, 0.65);
+  }
+
+  .dag-empty[hidden] {
+    display: none;
+  }
+
+  .dag-empty p {
+    margin: 0 0 16px;
+  }
+
+  .dag-legend {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px 24px;
+    padding-top: 20px;
+    border-top: 1px solid rgba(185, 188, 255, 0.1);
+    font-size: 12.5px;
+    color: rgba(215, 218, 252, 0.62);
+  }
+
+  .dag-legend__items {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px 20px;
+  }
+
+  .dag-legend__item {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .dag-legend__hint {
+    color: rgba(191, 193, 255, 0.46);
+    font-size: 12px;
+  }
+
+  :global(.star-dot) {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  :global(.star-dot--mastered) {
+    background: #96f5d1;
+    box-shadow: 0 0 8px rgba(150, 245, 209, 0.6);
+  }
+
+  :global(.star-dot--learning) {
+    background: var(--warm);
+    box-shadow: 0 0 8px rgba(255, 209, 189, 0.55);
+  }
+
+  :global(.star-dot--unlocked) {
+    background: var(--violet-400);
+    box-shadow: 0 0 8px rgba(146, 125, 255, 0.6);
+  }
+
+  :global(.star-dot--locked) {
+    background: rgba(191, 193, 255, 0.36);
+  }
+
+  @media (max-width: 780px) {
+    .dag-page {
+      width: calc(100% - 32px);
+      padding: 90px 0 36px;
+    }
+
+    .dag-controls {
+      align-items: flex-start;
+      width: 100%;
+    }
+  }
+</style>

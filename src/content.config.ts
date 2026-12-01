@@ -18,4 +18,21 @@ const notes = defineCollection({
   }),
 });
 
-export const collections = { notes };
+const tracks = defineCollection({
+  loader: glob({ base: './src/content/tracks', pattern: '**/*.md' }),
+  schema: z.object({
+    id: z.string().optional(),
+    title: z.string().optional(),
+    titleEn: z.string().optional(),
+    noteTitle: z.string().optional(),
+    stage: z.string().optional(),
+    stageEn: z.string().optional(),
+    stageOrder: z.number().int().optional(),
+    order: z.number().int().optional(),
+    prereqs: z.array(z.string()).optional(),
+    status: z.enum(['todo', 'learning', 'mastered']).optional(),
+    deliverable: z.string().optional(),
+  }),
+});
+
+export const collections = { notes, tracks };

@@ -1,0 +1,29 @@
+---
+import BaseLayout from '../../layouts/BaseLayout.astro';
+import SiteHeader from '../../components/SiteHeader.astro';
+import SiteFooter from '../../components/SiteFooter.astro';
+import DagRoadmap from '../../components/DagRoadmap.astro';
+import rawDagData from '../../data/dag-tracks.json';
+import type { DagTracksSnapshot } from '../../types/dag';
+
+const dagData = rawDagData as DagTracksSnapshot;
+const activeTrack = dagData.tracks[0];
+---
+
+<BaseLayout
+  title={`Learning Map — ${activeTrack.title.en} · Kanzaler`}
+  description={activeTrack.description.en}
+>
+  <div id="top"></div>
+  <SiteHeader activeNav="writing" />
+
+  <main>
+    <DagRoadmap track={activeTrack} allTracks={dagData.tracks} />
+  </main>
+
+  <SiteFooter topHref="#top" />
+
+  <script>
+    import '../../scripts/subpage';
+  </script>
+</BaseLayout>

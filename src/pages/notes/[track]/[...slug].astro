@@ -1,0 +1,639 @@
+---
+import 'katex/dist/katex.min.css';
+import { getCollection, render, type CollectionEntry } from 'astro:content';
+import BaseLayout from '../../../layouts/BaseLayout.astro';
+import SiteHeader from '../../../components/SiteHeader.astro';
+import SiteFooter from '../../../components/SiteFooter.astro';
+import rawDagData from '../../../data/dag-tracks.json';
+import {
+  STATUS_LABELS,
+  type DagNode,
+  type DagNoteRef,
+  type DagTrack,
+  type DagTracksSnapshot,
+} from '../../../types/dag';
+
+export async function getStaticPaths() {
+  const dagData = rawDagData as DagTracksSnapshot;
+  const entries = await getCollection('tracks');
+
+  const entryByRelPath = new Map<string, CollectionEntry<'tracks'>>();
+  const entryById = new Map<string, CollectionEntry<'tracks'>>();
+  for (const entry of entries) {
+    entryById.set(entry.id.replace(/\\/g, '/'), entry);
+    if (entry.filePath) {
+      const normalized = entry.filePath.replace(/\\/g, '/');
+      const idx = normalized.indexOf('src/content/tracks/');
+      if (idx !== -1) {
+        entryByRelPath.set(normalized.slice(idx + 'src/content/tracks/'.length), entry);
+      }
+    }
+  }
+
+  const paths = [];
+  for (const track of dagData.tracks) {
+    for (const node of track.nodes) {
+      for (const note of node.notes) {
+        const relKey = `${track.id}/${node.dirName}/${note.fileName}`;
+        const entry =
+          entryByRelPath.get(relKey) ??
+          entryById.get(note.entryId) ??
+          entryById.get(`${note.entryId}/index`);
+
+        if (!entry) {
+          throw new Error(`无法在 tracks 集合中匹配到 Markdown 文件: ${relKey}`);
+        }
+
+        const slug = note.isIndex ? node.dirName : `${node.dirName}/${note.slug}`;
+        paths.push({
+          params: { track: track.id, slug },
+          props: { track, node, note, entry },
+        });
+      }
+    }
+  }
+
+  return paths;
+}
+
+interface Props {
+  track: DagTrack;
+  node: DagNode;
+  note: DagNoteRef;
+  entry: CollectionEntry<'tracks'>;
+}
+
+const { track, node, note, entry } = Astro.props;
+const { Content } = await render(entry);
+
+const nodesById = new Map(track.nodes.map((n) => [n.id, n]));
+const prereqNodes = node.prereqs
+  .map((id) => nodesById.get(id))
+  .filter((n): n is DagNode => Boolean(n));
+const dependentNodes = node.dependents
+  .map((id) => nodesById.get(id))
+  .filter((n): n is DagNode => Boolean(n));
+
+const pageTitle = note.isIndex
+  ? `${node.title} · ${track.title.zhCN} — Kanzaler`
+  : `${note.title} · ${node.title} — Kanzaler`;
+---
+
+<BaseLayout title={pageTitle} description={node.deliverable}>
+  <div id="top"></div>
+  <SiteHeader activeNav="writing" />
+
+  <main class="note-shell">
+    <div class="note-aura" aria-hidden="true"></div>
+
+    <article class="note-article">
+      <!-- Serene single-column editorial header -->
+      <header class="note-header">
+        <div class="note-crumbs">
+          <a href={track.href} class="note-back">
+            ← <span class="lang-copy lang-copy--en">{track.title.en}</span>
+            <span class="lang-copy lang-copy--zh">{track.title.zhCN}</span>
+          </a>
+          <span class="note-crumb-sep" aria-hidden="true">/</span>
+          <span class="note-stage">
+            {node.indexLabel} ·{' '}
+            <span class="lang-copy lang-copy--en">{node.stageEn}</span>
+            <span class="lang-copy lang-copy--zh">{node.stage}</span>
+          </span>
+          {!note.isIndex && (
+            <>
+              <span class="note-crumb-sep" aria-hidden="true">/</span>
+              <a href={node.href} class="note-back">
+                <span class="lang-copy lang-copy--en">{node.titleEn}</span>
+                <span class="lang-copy lang-copy--zh">{node.title}</span>
+              </a>
+            </>
+          )}
+          <span class="note-status">
+            <i class={`star-dot star-dot--${node.computedStatus}`} aria-hidden="true"></i>
+            <span class="lang-copy lang-copy--en">{STATUS_LABELS[node.computedStatus].en}</span>
+            <span class="lang-copy lang-copy--zh">{STATUS_LABELS[node.computedStatus].zhCN}</span>
+          </span>
+        </div>
+
+        <h1 class="note-title">
+          {note.isIndex ? (
+            <>
+              <span class="lang-copy lang-copy--en">{node.titleEn}</span>
+              <span class="lang-copy lang-copy--zh">{node.title}</span>
+            </>
+          ) : (
+            <span>{note.title}</span>
+          )}
+        </h1>
+
+        <p class="note-deliverable">
+          <span class="note-deliverable__label">
+            <span class="lang-copy lang-copy--en">Deliverable</span>
+            <span class="lang-copy lang-copy--zh">验收目标</span>
+          </span>
+          <span>{node.deliverable}</span>
+        </p>
+
+        {node.notes.length > 1 && (
+          <nav class="note-tabs" aria-label="Node notes">
+            {node.notes.map((sibling) => (
+              <a
+                href={sibling.href}
+                class:list={['note-tab', { 'is-active': sibling.fileName === note.fileName }]}
+                aria-current={sibling.fileName === note.fileName ? 'page' : undefined}
+              >
+                {sibling.title}
+              </a>
+            ))}
+          </nav>
+        )}
+      </header>
+
+      <!-- Single-column Markdown reading body -->
+      <div class="note-prose">
+        <Content />
+      </div>
+
+      <!-- Quiet bottom DAG relations -->
+      <section class="note-relations" aria-label="Related nodes">
+        <div class="note-rel-col">
+          <p class="note-rel-label">
+            <span class="lang-copy lang-copy--en">Prerequisites</span>
+            <span class="lang-copy lang-copy--zh">前置依赖</span>
+          </p>
+          {prereqNodes.length > 0 ? (
+            <div class="note-rel-list">
+              {prereqNodes.map((item) => (
+                <a href={item.href} class="note-rel-card">
+                  <span class="note-rel-meta">
+                    <span>← {item.indexLabel} · {item.stage}</span>
+                    <span class="note-rel-status">
+                      <i class={`star-dot star-dot--${item.computedStatus}`} aria-hidden="true"></i>
+                      <span class="lang-copy lang-copy--en">{STATUS_LABELS[item.computedStatus].en}</span>
+                      <span class="lang-copy lang-copy--zh">{STATUS_LABELS[item.computedStatus].zhCN}</span>
+                    </span>
+                  </span>
+                  <strong class="note-rel-title">
+                    <span class="lang-copy lang-copy--en">{item.titleEn}</span>
+                    <span class="lang-copy lang-copy--zh">{item.title}</span>
+                  </strong>
+                </a>
+              ))}
+            </div>
+          ) : (
+            <p class="note-rel-empty">
+              <span class="lang-copy lang-copy--en">Entry node · No prerequisites</span>
+              <span class="lang-copy lang-copy--zh">起点节点 · 无前置依赖</span>
+            </p>
+          )}
+        </div>
+
+        <div class="note-rel-col">
+          <p class="note-rel-label">
+            <span class="lang-copy lang-copy--en">Unlocks next</span>
+            <span class="lang-copy lang-copy--zh">后续解锁</span>
+          </p>
+          {dependentNodes.length > 0 ? (
+            <div class="note-rel-list">
+              {dependentNodes.map((item) => (
+                <a href={item.href} class="note-rel-card">
+                  <span class="note-rel-meta">
+                    <span>{item.indexLabel} · {item.stage} →</span>
+                    <span class="note-rel-status">
+                      <i class={`star-dot star-dot--${item.computedStatus}`} aria-hidden="true"></i>
+                      <span class="lang-copy lang-copy--en">{STATUS_LABELS[item.computedStatus].en}</span>
+                      <span class="lang-copy lang-copy--zh">{STATUS_LABELS[item.computedStatus].zhCN}</span>
+                    </span>
+                  </span>
+                  <strong class="note-rel-title">
+                    <span class="lang-copy lang-copy--en">{item.titleEn}</span>
+                    <span class="lang-copy lang-copy--zh">{item.title}</span>
+                  </strong>
+                </a>
+              ))}
+            </div>
+          ) : (
+            <p class="note-rel-empty">
+              <span class="lang-copy lang-copy--en">Capstone node</span>
+              <span class="lang-copy lang-copy--zh">终态节点 · 无后续依赖</span>
+            </p>
+          )}
+        </div>
+      </section>
+    </article>
+  </main>
+
+  <SiteFooter topHref="#top" />
+
+  <script>
+    import '../../../scripts/subpage';
+  </script>
+</BaseLayout>
+
+<style>
+  .note-shell {
+    position: relative;
+    width: min(760px, calc(100% - 44px));
+    margin: 0 auto;
+    padding: 112px 0 60px;
+  }
+
+  .note-aura {
+    position: absolute;
+    z-index: -1;
+    top: 64px;
+    left: 50%;
+    width: min(720px, 94vw);
+    height: 360px;
+    transform: translateX(-50%);
+    background: radial-gradient(
+      ellipse,
+      rgba(95, 114, 255, 0.14) 0%,
+      rgba(146, 125, 255, 0.05) 45%,
+      transparent 74%
+    );
+    filter: blur(28px);
+    pointer-events: none;
+  }
+
+  .note-header {
+    padding-bottom: 24px;
+    margin-bottom: 32px;
+    border-bottom: 1px solid rgba(185, 188, 255, 0.14);
+  }
+
+  .note-crumbs {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 10px;
+    margin-bottom: 14px;
+    font-size: 13px;
+    color: rgba(205, 209, 245, 0.62);
+  }
+
+  .note-back {
+    color: var(--lavender-200);
+    transition: color 160ms ease;
+  }
+
+  .note-back:hover {
+    color: #fff;
+  }
+
+  .note-crumb-sep {
+    opacity: 0.35;
+  }
+
+  .note-stage {
+    color: #b9b6f2;
+  }
+
+  .note-status {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    border: 1px solid rgba(191, 193, 255, 0.18);
+    background: rgba(13, 16, 79, 0.45);
+    color: rgba(240, 241, 255, 0.86);
+    font-size: 12px;
+  }
+
+  .note-title {
+    margin: 0 0 16px;
+    font-family: var(--display);
+    font-size: clamp(34px, 4.4vw, 48px);
+    font-weight: 480;
+    line-height: 1.08;
+    letter-spacing: -0.015em;
+    color: var(--frost);
+  }
+
+  :global(html[data-locale='zh-CN']) .note-title {
+    font-family: var(--zh-serif);
+    font-size: clamp(28px, 3.4vw, 38px);
+    font-weight: 500;
+    line-height: 1.25;
+  }
+
+  .note-deliverable {
+    margin: 0;
+    padding: 2px 0 2px 14px;
+    border-left: 2px solid var(--violet-400);
+    color: rgba(230, 231, 255, 0.76);
+    font-size: 15px;
+    line-height: 1.65;
+    font-family: var(--body), 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  }
+
+  .note-deliverable__label {
+    display: inline-block;
+    margin-right: 10px;
+    color: #b9b6f2;
+    font-size: 12px;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+  }
+
+  .note-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 22px;
+    margin-top: 22px;
+    padding-top: 16px;
+    border-top: 1px solid rgba(185, 188, 255, 0.1);
+  }
+
+  .note-tab {
+    position: relative;
+    padding: 4px 0 8px;
+    color: rgba(215, 218, 252, 0.58);
+    font-size: 14px;
+    font-family: var(--body), 'PingFang SC', 'Microsoft YaHei', sans-serif;
+    transition: color 160ms ease;
+  }
+
+  .note-tab::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 1.5px;
+    background: var(--lavender-200);
+    transform: scaleX(0);
+    transform-origin: center;
+    transition: transform 180ms ease;
+  }
+
+  .note-tab:hover,
+  .note-tab.is-active {
+    color: #fff;
+  }
+
+  .note-tab.is-active::after {
+    transform: scaleX(1);
+  }
+
+  /* Claude-inspired technical reading prose: refined serif headings + crisp humanist sans body */
+  .note-prose {
+    font-family: var(--zh-sans);
+    font-size: 16px;
+    line-height: 1.85;
+    letter-spacing: 0.01em;
+    color: rgba(240, 241, 255, 0.88);
+  }
+
+  .note-prose :global(h1) {
+    display: none;
+  }
+
+  .note-prose :global(h2) {
+    margin: 2.1em 0 0.7em;
+    font-family: var(--display);
+    font-size: clamp(23px, 2.6vw, 28px);
+    font-weight: 500;
+    line-height: 1.3;
+    color: var(--frost);
+  }
+
+  :global(html[data-locale='zh-CN']) .note-prose :global(h2) {
+    font-family: var(--zh-serif);
+    font-weight: 500;
+    font-size: 22px;
+  }
+
+  .note-prose :global(h3) {
+    margin: 1.6em 0 0.55em;
+    font-size: 18px;
+    font-weight: 600;
+    color: var(--lavender-200);
+  }
+
+  .note-prose :global(p) {
+    margin: 0 0 1.1em;
+  }
+
+  .note-prose :global(ul),
+  .note-prose :global(ol) {
+    margin: 0 0 1.15em;
+    padding-left: 1.4em;
+  }
+
+  .note-prose :global(li) {
+    margin-bottom: 0.4em;
+  }
+
+  .note-prose :global(strong) {
+    color: #fff;
+    font-weight: 600;
+  }
+
+  .note-prose :global(a) {
+    color: var(--lavender-200);
+    text-decoration: underline;
+    text-decoration-color: rgba(201, 197, 255, 0.35);
+    text-underline-offset: 3px;
+  }
+
+  .note-prose :global(a:hover) {
+    color: #fff;
+    text-decoration-color: #fff;
+  }
+
+  .note-prose :global(blockquote) {
+    margin: 1.3em 0;
+    padding: 12px 18px;
+    border-left: 2px solid var(--violet-400);
+    border-radius: 0 12px 12px 0;
+    background: rgba(13, 16, 79, 0.42);
+    color: rgba(230, 231, 255, 0.8);
+  }
+
+  .note-prose :global(blockquote p:last-child) {
+    margin-bottom: 0;
+  }
+
+  .note-prose :global(:not(pre) > code) {
+    padding: 0.14em 0.42em;
+    border-radius: 6px;
+    border: 1px solid rgba(191, 193, 255, 0.16);
+    background: rgba(13, 16, 79, 0.58);
+    color: #dcd8ff;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-size: 0.86em;
+  }
+
+  .note-prose :global(pre.astro-code) {
+    margin: 1.35em 0;
+    padding: 16px 18px;
+    border-radius: 14px;
+    border: 1px solid rgba(191, 193, 255, 0.16);
+    background: rgba(8, 11, 46, 0.78) !important;
+    overflow-x: auto;
+    font-size: 13.5px;
+    line-height: 1.65;
+  }
+
+  .note-prose :global(table) {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 0;
+    margin: 1.4em 0;
+    border: 1px solid rgba(191, 193, 255, 0.16);
+    border-radius: 14px;
+    overflow: hidden;
+    font-size: 14.5px;
+    background: rgba(13, 16, 79, 0.34);
+  }
+
+  .note-prose :global(th) {
+    padding: 10px 14px;
+    text-align: left;
+    white-space: nowrap;
+    font-weight: 600;
+    color: var(--lavender-200);
+    background: rgba(191, 193, 255, 0.06);
+    border-bottom: 1px solid rgba(191, 193, 255, 0.14);
+  }
+
+  .note-prose :global(td) {
+    padding: 10px 14px;
+    color: rgba(235, 236, 255, 0.84);
+    border-bottom: 1px solid rgba(191, 193, 255, 0.08);
+    vertical-align: top;
+  }
+
+  .note-prose :global(tr:last-child td) {
+    border-bottom: 0;
+  }
+
+  .note-prose :global(.katex-display) {
+    margin: 1.35em 0;
+    padding: 14px 18px;
+    border-radius: 12px;
+    border: 1px solid rgba(191, 193, 255, 0.14);
+    background: rgba(13, 16, 79, 0.36);
+    overflow-x: auto;
+  }
+
+  .note-prose :global(.katex) {
+    color: var(--frost);
+  }
+
+  /* Bottom DAG dependency cards */
+  .note-relations {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 18px;
+    margin-top: 52px;
+    padding-top: 28px;
+    border-top: 1px solid rgba(185, 188, 255, 0.14);
+  }
+
+  .note-rel-label {
+    margin: 0 0 12px;
+    color: #b9b6f2;
+    font-size: 12px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+  }
+
+  .note-rel-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .note-rel-card {
+    display: block;
+    padding: 13px 16px;
+    border-radius: 14px;
+    border: 1px solid rgba(191, 193, 255, 0.16);
+    background: rgba(13, 16, 79, 0.4);
+    transition: border-color 170ms ease, background-color 170ms ease;
+  }
+
+  .note-rel-card:hover {
+    border-color: rgba(184, 173, 255, 0.72);
+    background: rgba(20, 25, 102, 0.56);
+  }
+
+  .note-rel-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+    font-size: 11.5px;
+    color: rgba(205, 209, 245, 0.58);
+  }
+
+  .note-rel-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .note-rel-title {
+    display: block;
+    font-size: 15px;
+    font-weight: 550;
+    color: var(--frost);
+  }
+
+  .note-rel-empty {
+    margin: 0;
+    padding: 14px;
+    border-radius: 14px;
+    border: 1px dashed rgba(191, 193, 255, 0.14);
+    color: rgba(205, 209, 245, 0.45);
+    font-size: 13px;
+  }
+
+  :global(.star-dot) {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  :global(.star-dot--mastered) {
+    background: #96f5d1;
+    box-shadow: 0 0 8px rgba(150, 245, 209, 0.6);
+  }
+
+  :global(.star-dot--learning) {
+    background: var(--warm);
+    box-shadow: 0 0 8px rgba(255, 209, 189, 0.55);
+  }
+
+  :global(.star-dot--unlocked) {
+    background: var(--violet-400);
+    box-shadow: 0 0 8px rgba(146, 125, 255, 0.6);
+  }
+
+  :global(.star-dot--locked) {
+    background: rgba(191, 193, 255, 0.36);
+  }
+
+  @media (max-width: 780px) {
+    .note-shell {
+      width: calc(100% - 32px);
+      padding: 90px 0 42px;
+    }
+
+    .note-status {
+      margin-left: 0;
+    }
+
+    .note-relations {
+      grid-template-columns: 1fr;
+    }
+  }
+</style>

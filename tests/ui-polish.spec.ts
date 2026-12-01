@@ -9,7 +9,7 @@ test('Chinese labels and the merged About copy render', async ({ page }) => {
   await page.getByTestId('locale-toggle').click();
   await expect(page.locator('[data-nav-link="library"] .lang-copy--zh')).toHaveText('资料库');
   await expect(page.locator('#writing-title .lang-copy--zh')).toBeVisible();
-  await expect(page.locator('.interest-list .lang-copy--zh')).toHaveText(['人工智能', '学习', '想象']);
+  await expect(page.locator('.interest-list .lang-copy--zh')).toHaveText(['人工智能', '底层系统', '思考与想象']);
   await expect(page.locator('.about-copy > p .lang-copy--zh')).toContainText('复旦大学的开放课程资料');
 });
 
