@@ -18,10 +18,12 @@ export interface FeaturedProject {
   title: LocalizedText;
   summary: LocalizedText;
   category: LocalizedText;
+  /** Optional explicit homepage section placement. */
+  section?: 'projects' | 'writing';
   repo?: string;
-  /** An external https link puts a published project in the Projects section. */
+  /** An external https link puts a published project in the Projects section by default. */
   href?: string;
-  /** Label of the card's main link (Projects section only). */
+  /** Label of the card's main link. */
   cta?: LocalizedText;
   tags: string[];
   placeholder: boolean;
@@ -88,15 +90,17 @@ export const siteContent: SiteContent = {
   featuredProjects: [
     {
       id: 'learning-notes',
-      title: { en: 'Learning Map & Notes', zhCN: '学习路线与笔记' },
+      title: { en: 'AI × Agent Infra Study Studio', zhCN: 'AI × Agent Infra 知识图谱与讲义' },
       summary: {
-        en: 'A DAG-organized map of what I am studying, paired with long-form technical notes.',
-        zhCN: '以依赖图谱串起大模型、Agent 与底层系统的脉络，边学边记，常看常新。',
+        en: 'A 43-node dual-track knowledge map covering GPU architecture, LLM inference & training systems, Agent runtimes, interactive simulators, runnable labs, and 35 core papers.',
+        zhCN: '6 阶段 43 节点双轨知识图谱，贯通 GPU、推理与训练系统及 Agent 运行时，内置交互模拟器、可运行实验与 35 篇顶会论文融通精讲。',
       },
       category: { en: 'Knowledge Map', zhCN: '知识脉络' },
-      href: '/notes/',
-      cta: { en: 'Explore the map', zhCN: '进入路线图' },
-      tags: ['DAG', 'AI Agent', 'Systems'],
+      section: 'writing',
+      repo: 'ai-infra-study',
+      href: 'https://kanzaler123.github.io/ai-infra-study/',
+      cta: { en: 'Explore the handbook', zhCN: '进入知识库' },
+      tags: ['AI Infra', 'Agent Infra', 'DAG', '43 Nodes'],
       placeholder: false,
       art: 'notes',
     },

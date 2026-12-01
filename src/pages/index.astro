@@ -20,10 +20,15 @@ const projects = siteContent.featuredProjects.map((project) => ({
   github: project.repo ? repoByName.get(project.repo) : undefined,
 }));
 const writingProjects = projects.filter(
-  (project) => project.placeholder || project.href?.startsWith('/notes')
+  (project) =>
+    project.section === 'writing' ||
+    (!project.section && (project.placeholder || project.href?.startsWith('/notes')))
 );
 // Published projects that live on their own site; the course library has a section of its own.
-const liveProjects = projects.filter((project) => !project.placeholder && project.href?.startsWith('https://'));
+const liveProjects = projects.filter(
+  (project) =>
+    project.section !== 'writing' && !project.placeholder && project.href?.startsWith('https://')
+);
 const petals = Array.from({ length: 26 }, (_, index) => ({
   left: (index * 37 + 4) % 100,
   delay: -((index * 1.73) % 18),
@@ -267,12 +272,25 @@ const petals = Array.from({ length: 26 }, (_, index) => ({
                     <a
                       class="project-link project-link--primary"
                       href={project.href}
+                      target={project.href.startsWith('https://') ? '_blank' : undefined}
+                      rel={project.href.startsWith('https://') ? 'noreferrer' : undefined}
                       data-testid="writing-notes-link"
                     >
                       <span class="lang-copy lang-copy--en">{project.cta?.en ?? 'Open'}</span>
                       <span class="lang-copy lang-copy--zh">{project.cta?.zhCN ?? '进入'}</span>
-                      <span aria-hidden="true">→</span>
+                      <span aria-hidden="true">{project.href.startsWith('https://') ? '↗' : '→'}</span>
                     </a>
+                    {project.repo && (
+                      <a
+                        class="project-link"
+                        href={project.github?.htmlUrl ?? `https://github.com/kanzaler123/${project.repo}`}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        <span class="lang-copy lang-copy--en">Source</span>
+                        <span class="lang-copy lang-copy--zh">源码</span>
+                      </a>
+                    )}
                   </div>
                 )}
               </div>
