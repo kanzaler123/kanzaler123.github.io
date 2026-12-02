@@ -1,0 +1,958 @@
+/* Extra Interactive Teaching Simulators (Widgets 6-20)
+ * Theme-compatible with Studio light/dark CSS variables */
+
+:root {
+  --wex-loaded: 1;
+}
+
+.wx-alert {
+  padding: 9px 12px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink);
+  margin-top: 8px;
+}
+
+.wx-alert--danger {
+  background: var(--danger-bg);
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
+  color: var(--danger);
+  font-weight: 550;
+}
+
+.wx-alert--warn {
+  background: var(--learning-bg);
+  border-color: color-mix(in srgb, var(--learning) 45%, var(--border));
+  color: var(--learning);
+  font-weight: 550;
+}
+
+.wx-alert--ok {
+  background: var(--mastered-bg);
+  border-color: color-mix(in srgb, var(--mastered) 45%, var(--border));
+  color: var(--mastered);
+  font-weight: 550;
+}
+
+.wx-alert--info {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--ink);
+}
+
+.wx-panel {
+  padding: 12px 14px;
+  border-radius: 11px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.wx-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.wx-row--between {
+  justify-content: space-between;
+}
+
+.wx-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.wx-input {
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 13px;
+  outline: none;
+  transition: border-color 120ms ease;
+}
+
+.wx-input:focus {
+  border-color: var(--accent);
+}
+
+.wx-input--sm {
+  width: 92px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.wx-input--md {
+  width: 150px;
+}
+
+.wx-svg-box {
+  border-radius: 11px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  padding: 8px;
+  overflow-x: auto;
+}
+
+.wx-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.wx-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 650;
+  font-family: var(--mono);
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--ink-secondary);
+}
+
+.wx-badge--accent {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.wx-badge--ok {
+  background: var(--mastered-bg);
+  border-color: color-mix(in srgb, var(--mastered) 40%, transparent);
+  color: var(--mastered);
+}
+
+.wx-badge--warn {
+  background: var(--learning-bg);
+  border-color: color-mix(in srgb, var(--learning) 40%, transparent);
+  color: var(--learning);
+}
+
+.wx-badge--danger {
+  background: var(--danger-bg);
+  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+  color: var(--danger);
+}
+
+.wx-tabs {
+  display: inline-flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.wx-tab {
+  padding: 5px 12px;
+  border-radius: 7px;
+  border: none;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 130ms ease;
+}
+
+.wx-tab:hover {
+  color: var(--ink);
+}
+
+.wx-tab.is-active {
+  background: var(--accent);
+  color: #fff;
+}
+
+.wx-mini-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  font-family: var(--mono);
+}
+
+.wx-mini-table th,
+.wx-mini-table td {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.wx-mini-table th {
+  font-family: var(--sans);
+  font-size: 11px;
+  color: var(--ink-muted);
+  font-weight: 650;
+}
+
+.wx-mini-table tr.is-active td {
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.wx-mini-table tr.is-danger td {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.wx-mini-table tr.is-ok td {
+  background: var(--mastered-bg);
+}
+
+/* 1. Float Bit Explorer */
+.wx-bit-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  padding: 10px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  align-items: flex-end;
+}
+
+.wx-bit-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-right: 6px;
+}
+
+.wx-bit-group__label {
+  font-size: 10px;
+  font-family: var(--mono);
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.wx-bit-group__cells {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+
+.wx-bit {
+  width: 24px;
+  height: 30px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  font-family: var(--mono);
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 100ms ease, box-shadow 100ms ease;
+}
+
+.wx-bit:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.12);
+}
+
+.wx-bit--sign {
+  background: var(--danger-bg);
+  border-color: color-mix(in srgb, var(--danger) 50%, var(--border));
+  color: var(--danger);
+}
+
+.wx-bit--exp {
+  background: var(--learning-bg);
+  border-color: color-mix(in srgb, var(--learning) 50%, var(--border));
+  color: var(--learning);
+}
+
+.wx-bit--mant {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.wx-bit--zero {
+  opacity: 0.58;
+}
+
+.wx-table-wrap {
+  overflow-x: auto;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+/* 3. Attention Heatmap */
+.wx-heatmap {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 4px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+
+.wx-heatmap th {
+  font-size: 11px;
+  color: var(--ink-secondary);
+  font-weight: 650;
+  padding: 4px 6px;
+  text-align: center;
+}
+
+.wx-hm-rowhead {
+  cursor: pointer;
+  border-radius: 6px;
+  padding: 4px 6px;
+  text-align: right;
+  font-weight: 650;
+  color: var(--ink);
+  transition: background 120ms ease;
+}
+
+.wx-hm-rowhead.is-selected {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.wx-hm-cell {
+  text-align: center;
+  padding: 8px 4px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  cursor: pointer;
+  font-weight: 650;
+  transition: transform 110ms ease, border-color 110ms ease;
+}
+
+.wx-hm-cell:hover {
+  transform: scale(1.04);
+  border-color: var(--accent);
+}
+
+.wx-hm-cell--masked {
+  background: repeating-linear-gradient(
+    -45deg,
+    var(--surface-subtle),
+    var(--surface-subtle) 4px,
+    var(--border) 4px,
+    var(--border) 6px
+  );
+  color: var(--ink-muted);
+  opacity: 0.65;
+}
+
+/* 4. Event Loop Queue Cards */
+.wx-queue-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.wx-queue-col {
+  padding: 9px 10px;
+  border-radius: 9px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  min-height: 92px;
+}
+
+.wx-queue-col__head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--ink-muted);
+  margin-bottom: 6px;
+}
+
+.wx-task-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.wx-task-pill {
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-family: var(--mono);
+  font-weight: 650;
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--accent-border);
+}
+
+.wx-task-pill--blocked {
+  background: var(--danger-bg);
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+}
+
+.wx-task-pill--thread {
+  background: var(--mastered-bg);
+  color: var(--mastered);
+  border-color: color-mix(in srgb, var(--mastered) 45%, transparent);
+}
+
+.wx-task-pill--wait {
+  background: var(--learning-bg);
+  color: var(--learning);
+  border-color: color-mix(in srgb, var(--learning) 45%, transparent);
+}
+
+/* 5. CPU Cache Line 8x8 Grid */
+.wx-cache-grid {
+  display: grid;
+  grid-template-columns: 38px repeat(8, minmax(0, 1fr));
+  gap: 3px;
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.wx-cache-rowlbl {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  color: var(--ink-muted);
+  font-weight: 650;
+}
+
+.wx-cache-cell {
+  aspect-ratio: 1 / 1;
+  min-height: 28px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10.5px;
+  cursor: pointer;
+  transition: all 120ms ease;
+}
+
+.wx-cache-cell.is-cached {
+  background: var(--mastered-bg);
+  border-color: color-mix(in srgb, var(--mastered) 45%, var(--border));
+  color: var(--mastered);
+}
+
+.wx-cache-cell.is-visited {
+  opacity: 0.72;
+}
+
+.wx-cache-cell.is-current-hit {
+  background: var(--mastered);
+  border-color: var(--mastered);
+  color: #fff;
+  font-weight: 700;
+  transform: scale(1.06);
+}
+
+.wx-cache-cell.is-current-miss {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+  font-weight: 700;
+  transform: scale(1.06);
+}
+
+.wx-cache-slots {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.wx-cache-slot {
+  padding: 7px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-family: var(--mono);
+  font-size: 11px;
+  text-align: center;
+}
+
+.wx-cache-slot.is-hot {
+  border-color: var(--mastered);
+  background: var(--mastered-bg);
+  color: var(--mastered);
+  font-weight: 700;
+}
+
+/* 6. MMU & cgroups v2 */
+.wx-vaddr-split {
+  display: flex;
+  border-radius: 9px;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.wx-vaddr-vpn {
+  flex: 1;
+  padding: 7px 10px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 700;
+  text-align: center;
+  border-right: 1px dashed var(--accent-border);
+}
+
+.wx-vaddr-off {
+  flex: 1.4;
+  padding: 7px 10px;
+  background: var(--surface);
+  color: var(--ink);
+  text-align: center;
+}
+
+.wx-gauge {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.wx-gauge__bar {
+  height: 14px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  position: relative;
+}
+
+.wx-gauge__fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 200ms ease, background 200ms ease;
+}
+
+.wx-gauge__fill.is-warn {
+  background: var(--learning);
+}
+
+.wx-gauge__fill.is-danger {
+  background: var(--danger);
+}
+
+/* 7. TorchDynamo Op Pipeline */
+.wx-op-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wx-op-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 120ms ease, opacity 120ms ease;
+}
+
+.wx-op-row:hover {
+  border-color: var(--accent);
+}
+
+.wx-op-row.is-off {
+  opacity: 0.48;
+  background: var(--surface-subtle);
+}
+
+.wx-op-row--break:not(.is-off) {
+  border-color: color-mix(in srgb, var(--danger) 55%, var(--border));
+  background: var(--danger-bg);
+}
+
+.wx-op-code {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--ink);
+}
+
+/* 8. FlashAttention Online Softmax Tiles */
+.wx-tile-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.wx-tile-card {
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  cursor: pointer;
+  font-family: var(--mono);
+  font-size: 11px;
+  transition: all 140ms ease;
+}
+
+.wx-tile-card.is-done {
+  border-color: color-mix(in srgb, var(--mastered) 45%, var(--border));
+  background: var(--mastered-bg);
+}
+
+.wx-tile-card.is-active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.wx-tile-card__head {
+  display: flex;
+  justify-content: space-between;
+  font-weight: 700;
+  margin-bottom: 5px;
+  color: var(--ink);
+}
+
+.wx-math-box {
+  padding: 11px 13px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--ink);
+}
+
+/* 9 & 14. Stacked Bar with Redline (VRAM & Context Budget) */
+.wx-stack-bar-wrap {
+  position: relative;
+  padding-top: 18px;
+  padding-bottom: 6px;
+}
+
+.wx-stack-bar {
+  display: flex;
+  height: 28px;
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-strong);
+}
+
+.wx-stack-seg {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #fff;
+  white-space: nowrap;
+  overflow: hidden;
+  transition: width 180ms ease;
+}
+
+.wx-redline {
+  position: absolute;
+  top: 12px;
+  bottom: 0;
+  width: 2px;
+  background: var(--danger);
+  pointer-events: none;
+}
+
+.wx-redline__tag {
+  position: absolute;
+  top: -14px;
+  transform: translateX(-50%);
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--danger);
+  white-space: nowrap;
+}
+
+.wx-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+  margin-top: 6px;
+}
+
+.wx-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.wx-legend-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 3px;
+  display: inline-block;
+}
+
+/* 10 & 14. Horizontal Progress Bars */
+.wx-hbar-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wx-hbar-row {
+  display: grid;
+  grid-template-columns: 64px 1fr 78px;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.wx-hbar {
+  height: 12px;
+  border-radius: 6px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  position: relative;
+}
+
+.wx-hbar__fill {
+  height: 100%;
+  border-radius: 6px;
+  transition: width 180ms ease, background 180ms ease;
+}
+
+/* 11. Speculative Decoding Token Strip */
+.wx-tok-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.wx-tok-pill {
+  padding: 5px 9px;
+  border-radius: 7px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-weight: 650;
+  border: 1px solid var(--border);
+}
+
+.wx-tok-pill--acc {
+  background: var(--mastered-bg);
+  border-color: color-mix(in srgb, var(--mastered) 50%, var(--border));
+  color: var(--mastered);
+}
+
+.wx-tok-pill--rej {
+  background: var(--danger-bg);
+  border-color: color-mix(in srgb, var(--danger) 50%, var(--border));
+  color: var(--danger);
+  text-decoration: line-through;
+}
+
+.wx-tok-pill--bonus {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.wx-tok-pill--drop {
+  background: var(--surface-subtle);
+  color: var(--ink-muted);
+  opacity: 0.55;
+}
+
+/* 12. 4-Replica Cluster Grid */
+.wx-replica-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.wx-replica-card {
+  padding: 10px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.wx-replica-card.is-hit {
+  border-color: var(--mastered);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--mastered) 20%, transparent);
+}
+
+.wx-replica-card.is-miss {
+  border-color: var(--learning);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--learning) 20%, transparent);
+}
+
+.wx-prefix-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+/* 13. MCP & A2A Protocol Inspector */
+.wx-step-rail {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.wx-step-btn {
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink-secondary);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: all 120ms ease;
+}
+
+.wx-step-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.wx-step-btn.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  font-weight: 650;
+}
+
+.wx-json-pre {
+  margin: 0;
+  padding: 11px 12px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  overflow-x: auto;
+  max-height: 290px;
+  color: var(--ink);
+}
+
+/* 15. GRPO Multi-Turn Loss Mask Inspector */
+.wx-grpo-tokens {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 12px;
+  border-radius: 11px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.wx-grpo-tok {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1.5px solid var(--border);
+  font-family: var(--mono);
+  cursor: pointer;
+  transition: transform 110ms ease, box-shadow 110ms ease;
+  min-width: 48px;
+}
+
+.wx-grpo-tok:hover {
+  transform: translateY(-1px);
+}
+
+.wx-grpo-tok.is-selected {
+  box-shadow: 0 0 0 2px var(--accent);
+}
+
+.wx-grpo-tok__txt {
+  font-size: 11.5px;
+  font-weight: 650;
+}
+
+.wx-grpo-tok__meta {
+  font-size: 9.5px;
+  opacity: 0.85;
+  margin-top: 2px;
+}
+
+.wx-grpo-tok--prompt {
+  background: var(--surface-subtle);
+  color: var(--ink-muted);
+  border-color: var(--border);
+}
+
+.wx-grpo-tok--asst {
+  background: var(--mastered-bg);
+  color: var(--mastered);
+  border-color: color-mix(in srgb, var(--mastered) 48%, var(--border));
+}
+
+.wx-grpo-tok--obs {
+  background: var(--learning-bg);
+  color: var(--learning);
+  border-color: color-mix(in srgb, var(--learning) 45%, var(--border));
+}
+
+.wx-grpo-tok--leak {
+  background: var(--danger-bg) !important;
+  color: var(--danger) !important;
+  border-color: var(--danger) !important;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--danger) 35%, transparent);
+}
+
+.wx-grpo-tok--dropped {
+  background: var(--surface-subtle) !important;
+  color: var(--danger) !important;
+  border-style: dashed !important;
+  border-color: var(--danger) !important;
+}
+
+/* Responsive */
+@media (max-width: 860px) {
+  .wx-tile-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .wx-queue-grid {
+    grid-template-columns: 1fr;
+  }
+  .wx-replica-grid {
+    grid-template-columns: 1fr;
+  }
+  .wx-cache-slots {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

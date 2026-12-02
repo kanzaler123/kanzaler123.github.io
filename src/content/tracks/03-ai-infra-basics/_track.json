@@ -1,0 +1,20 @@
+{
+  "title": {
+    "en": "Stage 3 · AI Infra Basics",
+    "zhCN": "阶段 3 · AI Infra 入门"
+  },
+  "shortTitle": {
+    "en": "03 · AI Infra Basics",
+    "zhCN": "03 · AI Infra 入门"
+  },
+  "description": {
+    "en": "GPU memory hierarchy, Roofline arithmetic, Prefill/Decode KV cache, PagedAttention, Triton kernel fusion, and continuous batching.",
+    "zhCN": "GPU 架构与存储层次、Roofline 算术、推理两阶段与 KV 账本、PagedAttention、Triton 算子融合与连续批处理。"
+  },
+  "group": "ai",
+  "groupLabel": {
+    "en": "AI Infra Track",
+    "zhCN": "AI Infra 轨"
+  },
+  "order": 6
+}

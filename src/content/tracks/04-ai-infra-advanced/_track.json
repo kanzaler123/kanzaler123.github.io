@@ -1,0 +1,20 @@
+{
+  "title": {
+    "en": "Stage 4 · AI Infra Advanced",
+    "zhCN": "阶段 4 · AI Infra 进阶"
+  },
+  "shortTitle": {
+    "en": "04 · AI Infra Advanced",
+    "zhCN": "04 · AI Infra 进阶"
+  },
+  "description": {
+    "en": "CUDA GEMM optimization, FlashAttention, Chunked Prefill & PD disaggregation, quantization, ZeRO/3D parallelism, MoE, and Nsight profiling.",
+    "zhCN": "CUDA 归约与 GEMM、FlashAttention、分块预填充与 PD 分离、量化与投机解码、ZeRO/3D 并行、MoE 与 nsys/ncu 剖析。"
+  },
+  "group": "ai",
+  "groupLabel": {
+    "en": "AI Infra Track",
+    "zhCN": "AI Infra 轨"
+  },
+  "order": 7
+}

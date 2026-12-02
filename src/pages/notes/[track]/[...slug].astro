@@ -1,5 +1,7 @@
 ---
 import 'katex/dist/katex.min.css';
+import '../../../styles/note-widgets.css';
+import '../../../styles/widgets-extra.css';
 import { getCollection, render, type CollectionEntry } from 'astro:content';
 import BaseLayout from '../../../layouts/BaseLayout.astro';
 import SiteHeader from '../../../components/SiteHeader.astro';
@@ -66,6 +68,7 @@ interface Props {
 const { track, node, note, entry } = Astro.props;
 const { Content } = await render(entry);
 
+const isPublicMode = !track.summary.hasPersonalProgress;
 const nodesById = new Map(track.nodes.map((n) => [n.id, n]));
 const prereqNodes = node.prereqs
   .map((id) => nodesById.get(id))
@@ -73,6 +76,9 @@ const prereqNodes = node.prereqs
 const dependentNodes = node.dependents
   .map((id) => nodesById.get(id))
   .filter((n): n is DagNode => Boolean(n));
+
+const hasPrereqs = prereqNodes.length > 0 || node.crossPrereqRefs.length > 0;
+const hasDependents = dependentNodes.length > 0 || node.crossDependents.length > 0;
 
 const pageTitle = note.isIndex
   ? `${node.title} · ${track.title.zhCN} — Kanzaler`
@@ -91,8 +97,8 @@ const pageTitle = note.isIndex
       <header class="note-header">
         <div class="note-crumbs">
           <a href={track.href} class="note-back">
-            ← <span class="lang-copy lang-copy--en">{track.title.en}</span>
-            <span class="lang-copy lang-copy--zh">{track.title.zhCN}</span>
+            ← <span class="lang-copy lang-copy--en">{track.shortTitle.en}</span>
+            <span class="lang-copy lang-copy--zh">{track.shortTitle.zhCN}</span>
           </a>
           <span class="note-crumb-sep" aria-hidden="true">/</span>
           <span class="note-stage">
@@ -109,11 +115,30 @@ const pageTitle = note.isIndex
               </a>
             </>
           )}
-          <span class="note-status">
-            <i class={`star-dot star-dot--${node.computedStatus}`} aria-hidden="true"></i>
-            <span class="lang-copy lang-copy--en">{STATUS_LABELS[node.computedStatus].en}</span>
-            <span class="lang-copy lang-copy--zh">{STATUS_LABELS[node.computedStatus].zhCN}</span>
-          </span>
+          {!isPublicMode ? (
+            <span class="note-status">
+              <i class={`star-dot star-dot--${node.computedStatus}`} aria-hidden="true"></i>
+              <span class="lang-copy lang-copy--en">{STATUS_LABELS[node.computedStatus].en}</span>
+              <span class="lang-copy lang-copy--zh">{STATUS_LABELS[node.computedStatus].zhCN}</span>
+            </span>
+          ) : (
+            (node.widget || node.hasLab) && (
+              <span class="note-feature-pills">
+                {node.widget && (
+                  <span class="note-pill note-pill--sim">
+                    <span class="lang-copy lang-copy--en">Interactive Sim</span>
+                    <span class="lang-copy lang-copy--zh">交互模拟器</span>
+                  </span>
+                )}
+                {node.hasLab && (
+                  <span class="note-pill note-pill--lab">
+                    <span class="lang-copy lang-copy--en">Runnable Lab</span>
+                    <span class="lang-copy lang-copy--zh">含实验代码</span>
+                  </span>
+                )}
+              </span>
+            )
+          )}
         </div>
 
         <h1 class="note-title">
@@ -130,7 +155,7 @@ const pageTitle = note.isIndex
         <p class="note-deliverable">
           <span class="note-deliverable__label">
             <span class="lang-copy lang-copy--en">Deliverable</span>
-            <span class="lang-copy lang-copy--zh">验收目标</span>
+            <span class="lang-copy lang-copy--zh">实践目标</span>
           </span>
           <span>{node.deliverable}</span>
         </p>
@@ -150,28 +175,57 @@ const pageTitle = note.isIndex
         )}
       </header>
 
+      {note.isIndex && node.widget && (
+        <div
+          class="note-widget-slot"
+          data-note-widget={JSON.stringify(node.widget)}
+          data-node-id={node.id}
+          hidden
+        ></div>
+      )}
+
       <!-- Single-column Markdown reading body -->
       <div class="note-prose">
         <Content />
       </div>
 
-      <!-- Quiet bottom DAG relations -->
+      <!-- Quiet bottom DAG relations (in-stage + cross-stage) -->
       <section class="note-relations" aria-label="Related nodes">
         <div class="note-rel-col">
           <p class="note-rel-label">
             <span class="lang-copy lang-copy--en">Prerequisites</span>
             <span class="lang-copy lang-copy--zh">前置依赖</span>
           </p>
-          {prereqNodes.length > 0 ? (
+          {hasPrereqs ? (
             <div class="note-rel-list">
               {prereqNodes.map((item) => (
                 <a href={item.href} class="note-rel-card">
                   <span class="note-rel-meta">
                     <span>← {item.indexLabel} · {item.stage}</span>
-                    <span class="note-rel-status">
-                      <i class={`star-dot star-dot--${item.computedStatus}`} aria-hidden="true"></i>
-                      <span class="lang-copy lang-copy--en">{STATUS_LABELS[item.computedStatus].en}</span>
-                      <span class="lang-copy lang-copy--zh">{STATUS_LABELS[item.computedStatus].zhCN}</span>
+                    {!isPublicMode && (
+                      <span class="note-rel-status">
+                        <i class={`star-dot star-dot--${item.computedStatus}`} aria-hidden="true"></i>
+                        <span class="lang-copy lang-copy--en">{STATUS_LABELS[item.computedStatus].en}</span>
+                        <span class="lang-copy lang-copy--zh">{STATUS_LABELS[item.computedStatus].zhCN}</span>
+                      </span>
+                    )}
+                  </span>
+                  <strong class="note-rel-title">
+                    <span class="lang-copy lang-copy--en">{item.titleEn}</span>
+                    <span class="lang-copy lang-copy--zh">{item.title}</span>
+                  </strong>
+                </a>
+              ))}
+              {node.crossPrereqRefs.map((item) => (
+                <a href={item.href} class="note-rel-card note-rel-card--cross">
+                  <span class="note-rel-meta">
+                    <span>
+                      ← <span class="lang-copy lang-copy--en">{item.trackShortTitle.en}</span>
+                      <span class="lang-copy lang-copy--zh">{item.trackShortTitle.zhCN}</span>
+                    </span>
+                    <span class="note-rel-cross-tag">
+                      <span class="lang-copy lang-copy--en">Cross-stage</span>
+                      <span class="lang-copy lang-copy--zh">跨阶段</span>
                     </span>
                   </span>
                   <strong class="note-rel-title">
@@ -192,18 +246,38 @@ const pageTitle = note.isIndex
         <div class="note-rel-col">
           <p class="note-rel-label">
             <span class="lang-copy lang-copy--en">Unlocks next</span>
-            <span class="lang-copy lang-copy--zh">后续解锁</span>
+            <span class="lang-copy lang-copy--zh">后续演进</span>
           </p>
-          {dependentNodes.length > 0 ? (
+          {hasDependents ? (
             <div class="note-rel-list">
               {dependentNodes.map((item) => (
                 <a href={item.href} class="note-rel-card">
                   <span class="note-rel-meta">
                     <span>{item.indexLabel} · {item.stage} →</span>
-                    <span class="note-rel-status">
-                      <i class={`star-dot star-dot--${item.computedStatus}`} aria-hidden="true"></i>
-                      <span class="lang-copy lang-copy--en">{STATUS_LABELS[item.computedStatus].en}</span>
-                      <span class="lang-copy lang-copy--zh">{STATUS_LABELS[item.computedStatus].zhCN}</span>
+                    {!isPublicMode && (
+                      <span class="note-rel-status">
+                        <i class={`star-dot star-dot--${item.computedStatus}`} aria-hidden="true"></i>
+                        <span class="lang-copy lang-copy--en">{STATUS_LABELS[item.computedStatus].en}</span>
+                        <span class="lang-copy lang-copy--zh">{STATUS_LABELS[item.computedStatus].zhCN}</span>
+                      </span>
+                    )}
+                  </span>
+                  <strong class="note-rel-title">
+                    <span class="lang-copy lang-copy--en">{item.titleEn}</span>
+                    <span class="lang-copy lang-copy--zh">{item.title}</span>
+                  </strong>
+                </a>
+              ))}
+              {node.crossDependents.map((item) => (
+                <a href={item.href} class="note-rel-card note-rel-card--cross">
+                  <span class="note-rel-meta">
+                    <span>
+                      <span class="lang-copy lang-copy--en">{item.trackShortTitle.en}</span>
+                      <span class="lang-copy lang-copy--zh">{item.trackShortTitle.zhCN}</span> →
+                    </span>
+                    <span class="note-rel-cross-tag">
+                      <span class="lang-copy lang-copy--en">Cross-stage</span>
+                      <span class="lang-copy lang-copy--zh">跨阶段</span>
                     </span>
                   </span>
                   <strong class="note-rel-title">
@@ -228,13 +302,14 @@ const pageTitle = note.isIndex
 
   <script>
     import '../../../scripts/subpage';
+    import '../../../scripts/note-enhancements';
   </script>
 </BaseLayout>
 
 <style>
   .note-shell {
     position: relative;
-    width: min(760px, calc(100% - 44px));
+    width: min(820px, calc(100% - 44px));
     margin: 0 auto;
     padding: 112px 0 60px;
   }
@@ -244,7 +319,7 @@ const pageTitle = note.isIndex
     z-index: -1;
     top: 64px;
     left: 50%;
-    width: min(720px, 94vw);
+    width: min(760px, 94vw);
     height: 360px;
     transform: translateX(-50%);
     background: radial-gradient(
@@ -301,6 +376,32 @@ const pageTitle = note.isIndex
     background: rgba(13, 16, 79, 0.45);
     color: rgba(240, 241, 255, 0.86);
     font-size: 12px;
+  }
+
+  .note-feature-pills {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .note-pill {
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    letter-spacing: 0.02em;
+  }
+
+  .note-pill--sim {
+    border: 1px solid rgba(146, 125, 255, 0.45);
+    background: rgba(146, 125, 255, 0.16);
+    color: #dcd6ff;
+  }
+
+  .note-pill--lab {
+    border: 1px solid rgba(150, 245, 209, 0.36);
+    background: rgba(150, 245, 209, 0.12);
+    color: #b7f9e0;
   }
 
   .note-title {
@@ -379,7 +480,7 @@ const pageTitle = note.isIndex
     transform: scaleX(1);
   }
 
-  /* Claude-inspired technical reading prose: refined serif headings + crisp humanist sans body */
+  /* Technical reading prose: refined serif headings + crisp humanist sans body */
   .note-prose {
     font-family: var(--zh-sans);
     font-size: 16px;
@@ -393,7 +494,7 @@ const pageTitle = note.isIndex
   }
 
   .note-prose :global(h2) {
-    margin: 2.1em 0 0.7em;
+    margin: 2.2em 0 0.75em;
     font-family: var(--display);
     font-size: clamp(23px, 2.6vw, 28px);
     font-weight: 500;
@@ -414,6 +515,13 @@ const pageTitle = note.isIndex
     color: var(--lavender-200);
   }
 
+  .note-prose :global(h4) {
+    margin: 1.35em 0 0.45em;
+    font-size: 16px;
+    font-weight: 600;
+    color: #dcd8ff;
+  }
+
   .note-prose :global(p) {
     margin: 0 0 1.1em;
   }
@@ -425,7 +533,13 @@ const pageTitle = note.isIndex
   }
 
   .note-prose :global(li) {
-    margin-bottom: 0.4em;
+    margin-bottom: 0.42em;
+  }
+
+  .note-prose :global(li > input[type='checkbox']) {
+    margin-right: 0.5em;
+    accent-color: var(--violet-400);
+    vertical-align: middle;
   }
 
   .note-prose :global(strong) {
@@ -458,6 +572,53 @@ const pageTitle = note.isIndex
     margin-bottom: 0;
   }
 
+  .note-prose :global(details) {
+    margin: 0.75em 0 1.25em;
+    padding: 12px 16px;
+    border-radius: 13px;
+    border: 1px solid rgba(191, 193, 255, 0.16);
+    background: rgba(13, 16, 79, 0.38);
+    transition: border-color 160ms ease, background-color 160ms ease;
+  }
+
+  .note-prose :global(details[open]) {
+    border-color: rgba(184, 173, 255, 0.36);
+    background: rgba(13, 16, 79, 0.54);
+  }
+
+  .note-prose :global(summary) {
+    cursor: pointer;
+    font-weight: 500;
+    color: var(--lavender-200);
+    list-style: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    user-select: none;
+  }
+
+  .note-prose :global(summary::-webkit-details-marker) {
+    display: none;
+  }
+
+  .note-prose :global(summary::before) {
+    content: '▸';
+    font-size: 12px;
+    color: var(--violet-400);
+    transition: transform 160ms ease;
+  }
+
+  .note-prose :global(details[open] > summary::before) {
+    transform: rotate(90deg);
+  }
+
+  .note-prose :global(details[open] > summary) {
+    margin-bottom: 10px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid rgba(191, 193, 255, 0.12);
+    color: #fff;
+  }
+
   .note-prose :global(:not(pre) > code) {
     padding: 0.14em 0.42em;
     border-radius: 6px;
@@ -487,7 +648,7 @@ const pageTitle = note.isIndex
     border: 1px solid rgba(191, 193, 255, 0.16);
     border-radius: 14px;
     overflow: hidden;
-    font-size: 14.5px;
+    font-size: 14.2px;
     background: rgba(13, 16, 79, 0.34);
   }
 
@@ -558,6 +719,11 @@ const pageTitle = note.isIndex
     transition: border-color 170ms ease, background-color 170ms ease;
   }
 
+  .note-rel-card--cross {
+    border-style: dashed;
+    border-color: rgba(191, 193, 255, 0.22);
+  }
+
   .note-rel-card:hover {
     border-color: rgba(184, 173, 255, 0.72);
     background: rgba(20, 25, 102, 0.56);
@@ -577,6 +743,14 @@ const pageTitle = note.isIndex
     display: inline-flex;
     align-items: center;
     gap: 5px;
+  }
+
+  .note-rel-cross-tag {
+    padding: 1px 6px;
+    border-radius: 999px;
+    border: 1px solid rgba(191, 193, 255, 0.2);
+    font-size: 10px;
+    color: #b9b6f2;
   }
 
   .note-rel-title {
@@ -628,7 +802,8 @@ const pageTitle = note.isIndex
       padding: 90px 0 42px;
     }
 
-    .note-status {
+    .note-status,
+    .note-feature-pills {
       margin-left: 0;
     }
 

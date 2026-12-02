@@ -1,0 +1,20 @@
+{
+  "title": {
+    "en": "Stage 0C · Dual-Track Systems Foundations",
+    "zhCN": "阶段 0C · 双轨系统底层底座"
+  },
+  "shortTitle": {
+    "en": "00C · Systems Base",
+    "zhCN": "00C · 系统底座"
+  },
+  "description": {
+    "en": "Python asyncio concurrency, Linux process & container isolation, C++ memory hierarchy, and PyTorch/CUDA internals.",
+    "zhCN": "Python 异步并发、Linux 进程与容器隔离、C++ 内存布局以及 PyTorch/CUDA 底层基础。"
+  },
+  "group": "foundation",
+  "groupLabel": {
+    "en": "Shared Foundations",
+    "zhCN": "双轨系统底座"
+  },
+  "order": 3
+}

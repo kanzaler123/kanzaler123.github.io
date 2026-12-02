@@ -11,75 +11,105 @@ const { track, allTracks } = Astro.props;
 const nodesById = new Map(track.nodes.map((node) => [node.id, node]));
 const rows = track.stages.map((stageGroup) => ({
   stageOrder: stageGroup.stageOrder,
+  stage: stageGroup.stage,
+  stageEn: stageGroup.stageEn,
   nodes: stageGroup.nodeIds
     .map((id) => nodesById.get(id))
     .filter((n): n is NonNullable<typeof n> => Boolean(n)),
 }));
 
+const isPublicMode = !track.summary.hasPersonalProgress;
 const activeCount = track.summary.counts.learning + track.summary.counts.unlocked;
+const totalAllNodes = allTracks.reduce((sum, item) => sum + item.summary.totalNodes, 0);
+const currentIdx = allTracks.findIndex((item) => item.id === track.id);
+const prevTrack = currentIdx > 0 ? allTracks[currentIdx - 1] : null;
+const nextTrack = currentIdx >= 0 && currentIdx < allTracks.length - 1 ? allTracks[currentIdx + 1] : null;
 ---
 
 <section
   class="dag-page"
   data-dag-roadmap
+  data-public-mode={isPublicMode ? 'true' : 'false'}
   data-dag-edges={JSON.stringify(track.edges.map(({ id, from, to }) => ({ id, from, to })))}
 >
   <div class="dag-aura" aria-hidden="true"></div>
 
   <header class="dag-header">
-    <div class="dag-header__copy">
-      <p class="dag-kicker">
-        <span class="lang-copy lang-copy--en">Learning Map · DAG</span>
-        <span class="lang-copy lang-copy--zh">知识脉络 · 学习路线</span>
-      </p>
-      <h1 class="dag-title">
-        <span class="lang-copy lang-copy--en">{track.title.en}</span>
-        <span class="lang-copy lang-copy--zh">{track.title.zhCN}</span>
-      </h1>
-      <p class="dag-desc">
-        <span class="lang-copy lang-copy--en">{track.description.en}</span>
-        <span class="lang-copy lang-copy--zh">{track.description.zhCN}</span>
-      </p>
-    </div>
+    <div class="dag-header__top">
+      <div class="dag-header__copy">
+        <p class="dag-kicker">
+          <span class="lang-copy lang-copy--en">
+            Learning Map · DAG{track.groupLabel ? ` · ${track.groupLabel.en}` : ''}
+          </span>
+          <span class="lang-copy lang-copy--zh">
+            知识脉络 · 双轨路线{track.groupLabel ? ` · ${track.groupLabel.zhCN}` : ''}
+          </span>
+        </p>
+        <h1 class="dag-title">
+          <span class="lang-copy lang-copy--en">{track.title.en}</span>
+          <span class="lang-copy lang-copy--zh">{track.title.zhCN}</span>
+        </h1>
+        <p class="dag-desc">
+          <span class="lang-copy lang-copy--en">{track.description.en}</span>
+          <span class="lang-copy lang-copy--zh">{track.description.zhCN}</span>
+        </p>
+      </div>
 
-    <div class="dag-controls">
-      {allTracks.length > 1 && (
-        <nav class="dag-track-tabs" aria-label="Learning tracks">
-          {allTracks.map((item) => (
-            <a
-              href={item.href}
-              class:list={['dag-track-tab', { 'is-active': item.id === track.id }]}
-              aria-current={item.id === track.id ? 'page' : undefined}
+      <div class="dag-meta-summary">
+        <span class="dag-stat-pill">
+          <span class="lang-copy lang-copy--en">
+            {track.summary.totalNodes} nodes · {allTracks.length} stages ({totalAllNodes} total)
+          </span>
+          <span class="lang-copy lang-copy--zh">
+            本阶段 {track.summary.totalNodes} 节点 · 全图谱 {allTracks.length} 阶段 {totalAllNodes} 节点
+          </span>
+        </span>
+
+        {!isPublicMode && (
+          <div class="dag-filter" role="group" aria-label="Filter nodes">
+            <button
+              type="button"
+              class="dag-filter-btn is-active"
+              data-dag-filter="all"
+              aria-pressed="true"
             >
-              <span class="lang-copy lang-copy--en">{item.title.en}</span>
-              <span class="lang-copy lang-copy--zh">{item.title.zhCN}</span>
-            </a>
-          ))}
-        </nav>
-      )}
-
-      <div class="dag-filter" role="group" aria-label="Filter nodes">
-        <button
-          type="button"
-          class="dag-filter-btn is-active"
-          data-dag-filter="all"
-          aria-pressed="true"
-        >
-          <span class="lang-copy lang-copy--en">All</span>
-          <span class="lang-copy lang-copy--zh">全部</span>
-        </button>
-        <span class="dag-filter-sep" aria-hidden="true">/</span>
-        <button
-          type="button"
-          class="dag-filter-btn"
-          data-dag-filter="active"
-          aria-pressed="false"
-        >
-          <span class="lang-copy lang-copy--en">Active ({activeCount})</span>
-          <span class="lang-copy lang-copy--zh">仅看进行中与已解锁 ({activeCount})</span>
-        </button>
+              <span class="lang-copy lang-copy--en">All</span>
+              <span class="lang-copy lang-copy--zh">全部</span>
+            </button>
+            <span class="dag-filter-sep" aria-hidden="true">/</span>
+            <button
+              type="button"
+              class="dag-filter-btn"
+              data-dag-filter="active"
+              aria-pressed="false"
+            >
+              <span class="lang-copy lang-copy--en">Active ({activeCount})</span>
+              <span class="lang-copy lang-copy--zh">仅看进行中与已解锁 ({activeCount})</span>
+            </button>
+          </div>
+        )}
       </div>
     </div>
+
+    {allTracks.length > 1 && (
+      <nav class="dag-track-tabs" aria-label="Learning stages">
+        {allTracks.map((item) => (
+          <a
+            href={item.href}
+            class:list={[
+              'dag-track-tab',
+              item.group ? `dag-track-tab--${item.group}` : undefined,
+              { 'is-active': item.id === track.id },
+            ]}
+            aria-current={item.id === track.id ? 'page' : undefined}
+          >
+            <i class="track-group-dot" aria-hidden="true"></i>
+            <span class="lang-copy lang-copy--en">{item.shortTitle.en}</span>
+            <span class="lang-copy lang-copy--zh">{item.shortTitle.zhCN}</span>
+          </a>
+        ))}
+      </nav>
+    )}
   </header>
 
   <div class="dag-stage-wrap">
@@ -136,7 +166,7 @@ const activeCount = track.summary.counts.learning + track.summary.counts.unlocke
                 data-node-id={node.id}
                 data-stage-order={node.stageOrder}
                 data-status={node.computedStatus}
-                data-tier={node.computedStatus === 'locked' ? 'muted' : 'normal'}
+                data-tier={!isPublicMode && node.computedStatus === 'locked' ? 'muted' : 'normal'}
                 data-prereqs={node.prereqs.join(',')}
                 data-dependents={node.dependents.join(',')}
               >
@@ -147,15 +177,31 @@ const activeCount = track.summary.counts.learning + track.summary.counts.unlocke
                       <span class="lang-copy lang-copy--en">{node.stageEn}</span>
                       <span class="lang-copy lang-copy--zh">{node.stage}</span>
                     </span>
-                    <span class="dag-card__status">
-                      <i class={`star-dot star-dot--${node.computedStatus}`} aria-hidden="true"></i>
-                      <span class="lang-copy lang-copy--en">
-                        {STATUS_LABELS[node.computedStatus].en}
+                    {!isPublicMode ? (
+                      <span class="dag-card__status">
+                        <i class={`star-dot star-dot--${node.computedStatus}`} aria-hidden="true"></i>
+                        <span class="lang-copy lang-copy--en">
+                          {STATUS_LABELS[node.computedStatus].en}
+                        </span>
+                        <span class="lang-copy lang-copy--zh">
+                          {STATUS_LABELS[node.computedStatus].zhCN}
+                        </span>
                       </span>
-                      <span class="lang-copy lang-copy--zh">
-                        {STATUS_LABELS[node.computedStatus].zhCN}
+                    ) : (
+                      <span class="dag-card__badges">
+                        {node.widget && (
+                          <span class="dag-badge dag-badge--sim" title="Interactive Simulator">
+                            <span class="lang-copy lang-copy--en">Sim</span>
+                            <span class="lang-copy lang-copy--zh">模拟</span>
+                          </span>
+                        )}
+                        {node.hasLab && (
+                          <span class="dag-badge dag-badge--lab" title="Runnable Lab Code">
+                            Lab
+                          </span>
+                        )}
                       </span>
-                    </span>
+                    )}
                   </div>
 
                   <h2 class="dag-card__title">
@@ -165,10 +211,22 @@ const activeCount = track.summary.counts.learning + track.summary.counts.unlocke
 
                   <div class="dag-card__foot">
                     <span>
-                      <span class="lang-copy lang-copy--en">
-                        {node.noteCount} {node.noteCount === 1 ? 'note' : 'notes'}
-                      </span>
-                      <span class="lang-copy lang-copy--zh">{node.noteCount} 篇笔记</span>
+                      {node.hasLab ? (
+                        <>
+                          <span class="lang-copy lang-copy--en">Notes + Lab</span>
+                          <span class="lang-copy lang-copy--zh">讲义 + 实验代码</span>
+                        </>
+                      ) : node.noteCount > 1 ? (
+                        <>
+                          <span class="lang-copy lang-copy--en">{node.noteCount} notes</span>
+                          <span class="lang-copy lang-copy--zh">{node.noteCount} 篇笔记</span>
+                        </>
+                      ) : (
+                        <>
+                          <span class="lang-copy lang-copy--en">Read note</span>
+                          <span class="lang-copy lang-copy--zh">阅读讲义</span>
+                        </>
+                      )}
                     </span>
                     <span class="dag-card__arrow" aria-hidden="true">↗</span>
                   </div>
@@ -193,19 +251,37 @@ const activeCount = track.summary.counts.learning + track.summary.counts.unlocke
   </div>
 
   <footer class="dag-legend">
-    <div class="dag-legend__items">
-      {STATUS_ORDER.map((status) => (
-        <span class="dag-legend__item">
-          <i class={`star-dot star-dot--${status}`} aria-hidden="true"></i>
-          <span class="lang-copy lang-copy--en">{STATUS_LABELS[status].en}</span>
-          <span class="lang-copy lang-copy--zh">{STATUS_LABELS[status].zhCN}</span>
-        </span>
-      ))}
+    {!isPublicMode ? (
+      <div class="dag-legend__items">
+        {STATUS_ORDER.map((status) => (
+          <span class="dag-legend__item">
+            <i class={`star-dot star-dot--${status}`} aria-hidden="true"></i>
+            <span class="lang-copy lang-copy--en">{STATUS_LABELS[status].en}</span>
+            <span class="lang-copy lang-copy--zh">{STATUS_LABELS[status].zhCN}</span>
+          </span>
+        ))}
+      </div>
+    ) : (
+      <span class="dag-legend__hint">
+        <span class="lang-copy lang-copy--en">Hover any card to trace prerequisites · Click to read</span>
+        <span class="lang-copy lang-copy--zh">悬停任意卡片点亮前置脉络 · 点击进入单栏精读</span>
+      </span>
+    )}
+
+    <div class="dag-stage-pager">
+      {prevTrack && (
+        <a href={prevTrack.href} class="dag-pager-link">
+          ← <span class="lang-copy lang-copy--en">{prevTrack.shortTitle.en}</span>
+          <span class="lang-copy lang-copy--zh">{prevTrack.shortTitle.zhCN}</span>
+        </a>
+      )}
+      {nextTrack && (
+        <a href={nextTrack.href} class="dag-pager-link">
+          <span class="lang-copy lang-copy--en">{nextTrack.shortTitle.en}</span>
+          <span class="lang-copy lang-copy--zh">{nextTrack.shortTitle.zhCN}</span> →
+        </a>
+      )}
     </div>
-    <span class="dag-legend__hint">
-      <span class="lang-copy lang-copy--en">Hover to trace prerequisites · Click to read</span>
-      <span class="lang-copy lang-copy--zh">悬停点亮前置脉络 · 点击进入单栏阅读</span>
-    </span>
   </footer>
 </section>
 
@@ -242,16 +318,22 @@ const activeCount = track.summary.counts.learning + track.summary.counts.unlocke
 
   .dag-header {
     display: flex;
-    flex-wrap: wrap;
-    align-items: flex-end;
-    justify-content: space-between;
-    gap: 18px 40px;
-    padding-bottom: 20px;
+    flex-direction: column;
+    gap: 20px;
+    padding-bottom: 16px;
     border-bottom: 1px solid rgba(185, 188, 255, 0.12);
   }
 
+  .dag-header__top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px 32px;
+  }
+
   .dag-header__copy {
-    flex: 1 1 420px;
+    flex: 1 1 500px;
     min-width: 0;
   }
 
@@ -266,46 +348,64 @@ const activeCount = track.summary.counts.learning + track.summary.counts.unlocke
   .dag-title {
     margin: 0;
     font-family: var(--display);
-    font-size: clamp(36px, 4.4vw, 56px);
+    font-size: clamp(34px, 4.2vw, 52px);
     font-weight: 480;
-    line-height: 1.04;
+    line-height: 1.06;
     letter-spacing: -0.015em;
     color: var(--frost);
   }
 
   :global(html[data-locale='zh-CN']) .dag-title {
     font-family: var(--zh-serif);
-    font-size: clamp(30px, 3.4vw, 42px);
+    font-size: clamp(28px, 3.2vw, 40px);
     font-weight: 500;
-    line-height: 1.2;
+    line-height: 1.22;
   }
 
   .dag-desc {
-    max-width: 580px;
+    max-width: 660px;
     margin: 12px 0 0;
     color: rgba(230, 231, 255, 0.68);
     font-size: 15.5px;
     line-height: 1.6;
   }
 
-  .dag-controls {
+  .dag-meta-summary {
     display: flex;
     flex-direction: column;
     align-items: flex-end;
-    gap: 14px;
+    gap: 10px;
+  }
+
+  .dag-stat-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 5px 12px;
+    border-radius: 999px;
+    border: 1px solid rgba(191, 193, 255, 0.18);
+    background: rgba(13, 16, 79, 0.45);
+    color: rgba(226, 228, 255, 0.78);
+    font-size: 12.5px;
+    white-space: nowrap;
   }
 
   .dag-track-tabs {
     display: flex;
     flex-wrap: wrap;
-    gap: 22px;
+    align-items: center;
+    gap: 10px 20px;
+    padding-top: 6px;
   }
 
   .dag-track-tab {
     position: relative;
-    padding: 4px 0 8px;
-    color: rgba(230, 231, 255, 0.6);
-    font-size: 14.5px;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 0 9px;
+    color: rgba(230, 231, 255, 0.58);
+    font-size: 14px;
+    white-space: nowrap;
     transition: color 180ms ease;
   }
 
@@ -329,6 +429,30 @@ const activeCount = track.summary.counts.learning + track.summary.counts.unlocke
 
   .dag-track-tab.is-active::after {
     width: 100%;
+  }
+
+  .track-group-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: rgba(191, 193, 255, 0.45);
+    flex-shrink: 0;
+  }
+
+  .dag-track-tab--foundation .track-group-dot {
+    background: #c9c5ff;
+  }
+
+  .dag-track-tab--agent .track-group-dot {
+    background: #96f5d1;
+  }
+
+  .dag-track-tab--ai .track-group-dot {
+    background: #927dff;
+  }
+
+  .dag-track-tab--convergence .track-group-dot {
+    background: #ffd1bd;
   }
 
   .dag-filter {
@@ -358,7 +482,7 @@ const activeCount = track.summary.counts.learning + track.summary.counts.unlocke
   }
 
   .dag-stage-wrap {
-    padding: 28px 0 24px;
+    padding: 32px 0 28px;
     overflow-x: visible;
   }
 
@@ -407,7 +531,7 @@ const activeCount = track.summary.counts.learning + track.summary.counts.unlocke
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 38px;
+    gap: 42px;
   }
 
   .dag-row {
@@ -415,7 +539,7 @@ const activeCount = track.summary.counts.learning + track.summary.counts.unlocke
     flex-wrap: wrap;
     align-items: center;
     justify-content: center;
-    gap: 32px 64px;
+    gap: 32px 56px;
     width: 100%;
   }
 
@@ -425,7 +549,7 @@ const activeCount = track.summary.counts.learning + track.summary.counts.unlocke
   }
 
   .dag-slot {
-    width: 244px;
+    width: 262px;
     flex-shrink: 0;
   }
 
@@ -433,11 +557,11 @@ const activeCount = track.summary.counts.learning + track.summary.counts.unlocke
     display: flex;
     flex-direction: column;
     justify-content: space-between;
-    min-height: 88px;
-    padding: 13px 16px;
+    min-height: 94px;
+    padding: 14px 16px;
     border-radius: 16px;
     border: 1px solid rgba(191, 193, 255, 0.2);
-    background: rgba(13, 16, 79, 0.46);
+    background: rgba(13, 16, 79, 0.48);
     backdrop-filter: blur(8px);
     transition:
       border-color 180ms ease,
@@ -448,19 +572,19 @@ const activeCount = track.summary.counts.learning + track.summary.counts.unlocke
 
   .dag-slot[data-tier='normal'] .dag-card {
     border-color: rgba(191, 193, 255, 0.24);
-    background: rgba(13, 16, 79, 0.5);
+    background: rgba(13, 16, 79, 0.52);
     opacity: 1;
   }
 
   .dag-slot[data-tier='normal'] .dag-card:hover {
     border-color: rgba(184, 173, 255, 0.72);
-    background: rgba(20, 25, 102, 0.64);
+    background: rgba(20, 25, 102, 0.66);
     box-shadow: 0 12px 32px rgba(2, 4, 38, 0.45), 0 0 22px rgba(146, 125, 255, 0.16);
   }
 
   .dag-slot[data-tier='focus'] .dag-card {
     border-color: rgba(184, 173, 255, 0.92);
-    background: rgba(31, 36, 126, 0.68);
+    background: rgba(31, 36, 126, 0.7);
     box-shadow: 0 0 28px rgba(146, 125, 255, 0.24);
     opacity: 1;
   }
@@ -488,7 +612,10 @@ const activeCount = track.summary.counts.learning + track.summary.counts.unlocke
 
   .dag-card__stage {
     color: #b9b6f2;
-    opacity: 0.85;
+    opacity: 0.88;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .dag-card__status {
@@ -496,10 +623,38 @@ const activeCount = track.summary.counts.learning + track.summary.counts.unlocke
     align-items: center;
     gap: 5px;
     color: rgba(230, 231, 255, 0.72);
+    flex-shrink: 0;
+  }
+
+  .dag-card__badges {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .dag-badge {
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 10px;
+    letter-spacing: 0.03em;
+    line-height: 1.45;
+  }
+
+  .dag-badge--sim {
+    border: 1px solid rgba(146, 125, 255, 0.45);
+    background: rgba(146, 125, 255, 0.18);
+    color: #dcd6ff;
+  }
+
+  .dag-badge--lab {
+    border: 1px solid rgba(150, 245, 209, 0.36);
+    background: rgba(150, 245, 209, 0.12);
+    color: #b7f9e0;
   }
 
   .dag-card__title {
-    margin: 9px 0 7px;
+    margin: 10px 0 8px;
     font-family: var(--body);
     font-size: 15.5px;
     font-weight: 600;
@@ -514,7 +669,7 @@ const activeCount = track.summary.counts.learning + track.summary.counts.unlocke
   :global(html[data-locale='zh-CN']) .dag-card__title {
     font-family: var(--zh-sans);
     font-weight: 500;
-    font-size: 14.5px;
+    font-size: 15px;
     letter-spacing: 0.01em;
   }
 
@@ -523,7 +678,7 @@ const activeCount = track.summary.counts.learning + track.summary.counts.unlocke
     align-items: center;
     justify-content: space-between;
     font-size: 11.5px;
-    color: rgba(205, 209, 245, 0.52);
+    color: rgba(205, 209, 245, 0.56);
   }
 
   .dag-card__arrow {
@@ -577,8 +732,25 @@ const activeCount = track.summary.counts.learning + track.summary.counts.unlocke
   }
 
   .dag-legend__hint {
-    color: rgba(191, 193, 255, 0.46);
-    font-size: 12px;
+    color: rgba(191, 193, 255, 0.56);
+    font-size: 12.5px;
+  }
+
+  .dag-stage-pager {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 16px;
+  }
+
+  .dag-pager-link {
+    color: var(--lavender-200);
+    font-size: 13px;
+    transition: color 160ms ease;
+  }
+
+  .dag-pager-link:hover {
+    color: #fff;
   }
 
   :global(.star-dot) {
@@ -614,7 +786,7 @@ const activeCount = track.summary.counts.learning + track.summary.counts.unlocke
       padding: 90px 0 36px;
     }
 
-    .dag-controls {
+    .dag-meta-summary {
       align-items: flex-start;
       width: 100%;
     }

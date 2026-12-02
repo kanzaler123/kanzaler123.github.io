@@ -352,3 +352,38 @@ test('mobile navigation opens and closes accessibly', async ({ page }, testInfo)
   await page.getByRole('link', { name: /^library$/i }).click();
   await expect(menu).toHaveAttribute('aria-expanded', 'false');
 });
+
+test('Notes & Reading opens the in-site 6-stage dark DAG map', async ({ page }) => {
+  await page.goto('/');
+  const notesLink = page.getByTestId('writing-notes-link');
+  await expect(notesLink).toHaveAttribute('href', '/notes/');
+  await expect(notesLink).not.toHaveAttribute('target', '_blank');
+
+  await notesLink.click();
+  await expect(page).toHaveURL(/\/notes\/$/);
+  await expect(page.locator('.dag-track-tab')).toHaveCount(6);
+  await expect(page.locator('[data-dag-slot]')).toHaveCount(7);
+  await expect(page.locator('[data-dag-slot][data-tier="muted"]')).toHaveCount(0);
+  await expect(page.locator('.dag-edge').first()).toHaveAttribute('d', /^M /);
+
+  await page.locator('.dag-track-tab[href="/notes/03-ai-infra-basics/"]').click();
+  await expect(page).toHaveURL(/\/notes\/03-ai-infra-basics\/$/);
+  await expect(page.locator('[data-dag-slot]')).toHaveCount(7);
+});
+
+test('Note detail pages render KaTeX, Mermaid diagrams, interactive simulators, and lab tabs', async ({ page }) => {
+  await page.goto('/notes/03-ai-infra-basics/roofline-arithmetic/');
+  await expect(page.locator('.note-tab')).toHaveCount(2);
+  await expect(page.locator('.katex-display').first()).toBeVisible();
+  await expect(page.locator('.mermaid-frame svg').first()).toBeVisible({ timeout: 20000 });
+  await expect(page.locator('.note-widget-slot .widget-card')).toBeVisible();
+
+  await page.locator('.note-widget-slot [data-preset="h100_fp8"]').click();
+  await expect(page.locator('.note-widget-slot [data-out="peak"]')).toContainText('1979');
+
+  const dims = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    clientWidth: document.documentElement.clientWidth,
+  }));
+  expect(dims.scrollWidth).toBeLessThanOrEqual(dims.clientWidth);
+});

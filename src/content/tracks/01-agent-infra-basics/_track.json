@@ -1,0 +1,20 @@
+{
+  "title": {
+    "en": "Stage 1 · Agent Infra Basics",
+    "zhCN": "阶段 1 · Agent Infra 入门"
+  },
+  "shortTitle": {
+    "en": "01 · Agent Basics",
+    "zhCN": "01 · Agent 入门"
+  },
+  "description": {
+    "en": "Explicit FSM loops, structured tool calling, MCP protocol, tool gateways, context compilation, and hybrid memory.",
+    "zhCN": "显式状态机、工具调用与结构化输出、MCP 协议、工具网关、上下文编译与混合记忆。"
+  },
+  "group": "agent",
+  "groupLabel": {
+    "en": "Agent Infra Track",
+    "zhCN": "Agent Infra 轨"
+  },
+  "order": 4
+}

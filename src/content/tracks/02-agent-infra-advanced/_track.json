@@ -1,0 +1,20 @@
+{
+  "title": {
+    "en": "Stage 2 · Agent Infra Advanced",
+    "zhCN": "阶段 2 · Agent Infra 进阶"
+  },
+  "shortTitle": {
+    "en": "02 · Agent Advanced",
+    "zhCN": "02 · Agent 进阶"
+  },
+  "description": {
+    "en": "Durable checkpointing, multi-agent orchestration, hardened sandboxes & warm pools, OTel tracing, replay, and eval CI gates.",
+    "zhCN": "持久化断点续跑、多 Agent 编排、加固沙箱与暖池、OTel 全链路追踪、轨迹回放与回归评测门禁。"
+  },
+  "group": "agent",
+  "groupLabel": {
+    "en": "Agent Infra Track",
+    "zhCN": "Agent Infra 轨"
+  },
+  "order": 5
+}

@@ -11,6 +11,159 @@ const VALID_RAW_STATUSES = new Set(['todo', 'learning', 'mastered']);
 const FORBIDDEN_MANUAL_STATUSES = new Set(['locked', 'unlocked']);
 const ID_PATTERN = /^[a-z0-9][a-z0-9-_]*$/;
 
+const WIDGET_REGISTRY = {
+  'computer-bits-mem': {
+    id: 'float-bit-explorer',
+    title: 'FP32 / BF16 / FP16 / FP8 / MXFP4 浮点位拆解器',
+    subtitle: '点击翻转符号/指数/尾数位，直观观察精度截断、FP16 65504 上溢与微缩放块量化误差',
+  },
+  'micrograd-autograd': {
+    id: 'autograd-dag-sim',
+    title: 'Micrograd 计算图前反向自动微分步进器',
+    subtitle: '逐步演练菱形图链式法则反向传播，对比正确 += 梯度累加与经典 = 覆写 Bug',
+  },
+  'self-attention-rope': {
+    id: 'attention-heatmap-sim',
+    title: 'Self-Attention 因果掩码、温度与 RoPE 旋转可视化器',
+    subtitle: '实时拖动温度与因果掩码开关观察注意力热力图，直观验证 RoPE 相对距离不变性',
+  },
+  'modern-transformer': {
+    id: 'attention-heatmap-sim',
+    title: '现代 Transformer 注意力权重与 RoPE 几何交互实验室',
+    subtitle: '验证因果掩码、缩放点积与旋转位置编码如何协同支撑自回归语言建模',
+  },
+  'python-asyncio': {
+    id: 'event-loop-lag-sim',
+    title: 'Event Loop 单线程调度与 Loop Lag 阻塞波形仪',
+    subtitle: '实时注入 time.sleep 阻塞与 asyncio.to_thread 卸载，观察并发吞吐与抖动变化',
+  },
+  'cpp-memory-cache': {
+    id: 'cpu-cache-line-sim',
+    title: '64B Cache Line 命中热力图与伪共享 MESI 模拟器',
+    subtitle: '对比行主序/列主序/分块 Tiling 缓存命中率，交互观察双核伪共享乒乓失效',
+  },
+  'linux-process-mem': {
+    id: 'virtual-mem-mmu-sim',
+    title: '虚拟内存页表 MMU / TLB 与 cgroups v2 限额模拟器',
+    subtitle: '交互查表演练 VA→PA 地址翻译、TLB 命中与缺页中断，触发 OOM 137 退出码',
+  },
+  'container-primitives': {
+    id: 'virtual-mem-mmu-sim',
+    title: 'Linux 内存隔离与 cgroups v2 资源限额沙盘',
+    subtitle: '演练 memory.max OOM(137) 与 pids.max(EAGAIN) 拦截 Fork Bomb 的内核机制',
+  },
+  'torch-compile-stack': {
+    id: 'torch-compile-graph-sim',
+    title: 'TorchDynamo FX 图捕获、Graph Break 与 Inductor 融合可视化',
+    subtitle: '插拔 print() / .item() 触发 Graph Break，实时查看融合内核数与 HBM 流量节省',
+  },
+  'pytorch-profiler': {
+    id: 'torch-compile-graph-sim',
+    title: '算子融合与 Graph Break 对 HBM 访存的量化影响',
+    subtitle: '模拟 Eager 碎核发射 vs torch.compile 融合内核的显存带宽与启动开销对比',
+  },
+  'agent-loop-fsm': {
+    id: 'agent-runtime-sim',
+    title: 'Agent Runtime 状态机与容错步进模拟器',
+    subtitle: '逐步演练状态迁移、工具故障重试、上下文预算治理与 Checkpoint 恢复',
+  },
+  'durable-execution': {
+    id: 'agent-runtime-sim',
+    title: 'Durable Execution 崩溃恢复与零重复调用模拟器',
+    subtitle: '注入进程强杀故障，实时观察 WAL Checkpoint 如何跳过已完成步骤实现幂等续跑',
+  },
+  'context-compiler': {
+    id: 'context-budget-sim',
+    title: 'Context Token 预算编译、前缀保活与 RRF 融合模拟器',
+    subtitle: '拖动各段 Token 预算，观察前缀缓存命中、大输出外置句柄与 RRF 混合检索排序',
+  },
+  'hybrid-memory': {
+    id: 'context-budget-sim',
+    title: '混合检索 RRF 倒数排名融合与上下文注入预算器',
+    subtitle: '调节 BM25 与向量检索排名，直观理解 RRF 平滑融合与记忆窗口配额管理',
+  },
+  'mcp-protocol': {
+    id: 'mcp-a2a-inspector',
+    title: 'MCP & A2A 双协议 JSON-RPC 2.0 报文帧步进检查器',
+    subtitle: '逐帧拆解 MCP 握手/工具调用 isError 与 A2A Agent Card/异步 Task 协作协议',
+  },
+  'a2a-interop-protocol': {
+    id: 'mcp-a2a-inspector',
+    title: 'A2A 跨智能体互操作与 MCP 纵向总线双协议检查器',
+    subtitle: '切换对比 A2A Agent Card + Task 状态机与 MCP JSON-RPC 2.0 真实报文载荷',
+  },
+  'gpu-architecture': {
+    id: 'gpu-memory-hierarchy',
+    title: 'GPU 存储层次与 Tiling 访存模拟器',
+    subtitle: '探索 Register / Shared Memory / L2 / HBM 带宽延迟差异与分块复用收益',
+  },
+  'roofline-arithmetic': {
+    id: 'roofline-calculator',
+    title: 'Roofline 交互式性能边界计算器',
+    subtitle: '实时调整算力、显存带宽与算术强度，观察理想屋顶、经验屋顶与拐点变化',
+  },
+  'paged-attention': {
+    id: 'kv-paged-simulator',
+    title: 'KV Cache 分页与 Prefix Cache 复用模拟器',
+    subtitle: '动态演练 BlockTable 映射、物理块分配回收、Copy-on-Write 与碎片率对比',
+  },
+  'agentic-prefix-kv': {
+    id: 'kv-paged-simulator',
+    title: 'Prefix Cache 多轮前缀复用模拟器',
+    subtitle: '动态演练多轮 Agent 共享系统提示词下的 KV 物理块引用计数与命中节省',
+  },
+  'continuous-batching': {
+    id: 'continuous-batching-sim',
+    title: 'Continuous Batching & Chunked Prefill 调度模拟器',
+    subtitle: '对比 Static Batching 与迭代级调度下的气泡浪费、TTFT 与 TPOT 表现',
+  },
+  'triton-kernels': {
+    id: 'online-softmax-tiler',
+    title: '片上 SRAM 分块归约与 Online Softmax 步进可视化',
+    subtitle: '逐块观察最大值动态重缩放与单遍 HBM 读写如何把带宽利用率推至物理上限',
+  },
+  'flash-attention': {
+    id: 'online-softmax-tiler',
+    title: 'FlashAttention Online Softmax 逐 Tile 重缩放模拟器',
+    subtitle: '在 Tile 3 注入极大离群值，亲眼见证 Online Softmax 零误差重缩放且零 O(N²) 显存',
+  },
+  'train-memory-zero': {
+    id: 'zero-4d-parallel-sim',
+    title: 'ZeRO-1/2/3 与 4D 并行单卡显存/通信交互沙盘',
+    subtitle: '自由组合 7B/70B/671B 模型与 ZeRO/TP/PP/CP，实时核对 80GB HBM 红线与通信开销',
+  },
+  'nccl-3d-parallel': {
+    id: 'zero-4d-parallel-sim',
+    title: '3D / 4D 分布式并行显存切分与集合通信计算沙盘',
+    subtitle: '量化对比 DP/ZeRO、TP AllReduce 与 PP 气泡在多机多卡规模下的真实权衡',
+  },
+  'moe-cp-scaling': {
+    id: 'dualpipe-moe-sim',
+    title: 'DualPipe 零气泡甘特图与 MoE 优惠券陷阱/Aux-Free 模拟器',
+    subtitle: '对比 1F1B 与 DualPipe 双向通信重叠，实时计算单专家有效 Batch 与动态偏置收敛',
+  },
+  'quant-spec-decode': {
+    id: 'quant-spec-curve-sim',
+    title: 'W4A16/FP8 量化收益拐点与投机解码加速比双实验室',
+    subtitle: '绘制不同 Batch 下的量化 Roofline 交叉拐点，并动态调节 (α, γ, c) 测投机解码收益',
+  },
+  'chunked-pd-serving': {
+    id: 'pd-disagg-router-sim',
+    title: 'Chunked Prefill、PD 分离与集群 Prefix-Aware 路由沙盘',
+    subtitle: '对比共卡、分块预填充与 PD 分离下的 P99 TTFT/TPOT，以及多实例 KV 命中路由',
+  },
+  'cluster-routing-epd': {
+    id: 'pd-disagg-router-sim',
+    title: 'Dynamo / llm-d 集群前缀感知路由与 PD/EPD 分离模拟器',
+    subtitle: '模拟 4 副本集群下轮询 vs Prefix-Aware Radix 路由的 KV 命中率与尾延迟差距',
+  },
+  'agentic-rl-infra': {
+    id: 'grpo-loss-mask-sim',
+    title: 'Agentic GRPO 多轮轨迹与 Observation loss_mask 诊断器',
+    subtitle: '一键注入 Off-by-1 移位错位与漏掩码 Bug，直观定位策略梯度污染 Token',
+  },
+};
+
 function extractFirstHeading(markdown) {
   const match = markdown.match(/^#\s+(.+?)\s*$/m);
   return match ? match[1].replace(/[*_`]/g, '').trim() : null;
@@ -99,7 +252,10 @@ function buildTrack(trackDirPath, trackId) {
   }
 
   const title = readLocalized(trackMeta.title, trackId);
+  const shortTitle = trackMeta.shortTitle ? readLocalized(trackMeta.shortTitle, title.en) : title;
   const description = readLocalized(trackMeta.description, '');
+  const group = typeof trackMeta.group === 'string' ? trackMeta.group : undefined;
+  const groupLabel = trackMeta.groupLabel ? readLocalized(trackMeta.groupLabel, '') : undefined;
   const order = typeof trackMeta.order === 'number' ? trackMeta.order : 999;
 
   const nodeDirs = fs
@@ -153,6 +309,9 @@ function buildTrack(trackDirPath, trackId) {
     if (fm.prereqs !== undefined && !Array.isArray(fm.prereqs)) {
       nodeErrors.push('prereqs 必须为字符串数组');
     }
+    if (fm.crossPrereqs !== undefined && !Array.isArray(fm.crossPrereqs)) {
+      nodeErrors.push('crossPrereqs 必须为字符串数组');
+    }
 
     const statusStr = typeof fm.status === 'string' ? fm.status.trim() : '';
     if (FORBIDDEN_MANUAL_STATUSES.has(statusStr)) {
@@ -181,6 +340,10 @@ function buildTrack(trackDirPath, trackId) {
       errors.push(`[${trackId}] 节点 "${id}" 不能依赖自身（自环）`);
       continue;
     }
+
+    const crossPrereqs = [
+      ...new Set((fm.crossPrereqs ?? []).map((p) => String(p).trim()).filter(Boolean)),
+    ];
 
     const mdFiles = fs
       .readdirSync(nodeDirPath, { withFileTypes: true })
@@ -224,6 +387,7 @@ function buildTrack(trackDirPath, trackId) {
     });
 
     const cleanedNotes = notes.map(({ _order, ...rest }) => rest);
+    const widget = WIDGET_REGISTRY[id];
 
     const nodeRecord = {
       id,
@@ -238,11 +402,16 @@ function buildTrack(trackDirPath, trackId) {
       order: fm.order,
       prereqs,
       dependents: [],
+      crossPrereqs,
+      crossPrereqRefs: [],
+      crossDependents: [],
       rawStatus: statusStr,
       computedStatus: 'locked',
       deliverable: fm.deliverable.trim(),
       href: `/notes/${trackId}/${dirName}/`,
       noteCount: cleanedNotes.length,
+      hasLab: cleanedNotes.some((n) => n.slug === 'lab'),
+      ...(widget ? { widget } : {}),
       notes: cleanedNotes,
     };
 
@@ -359,10 +528,20 @@ function buildTrack(trackDirPath, trackId) {
   }
   const stages = [...stageMap.values()].sort((a, b) => a.stageOrder - b.stageOrder);
 
+  const counts = {
+    mastered: sortedNodes.filter((n) => n.computedStatus === 'mastered').length,
+    learning: sortedNodes.filter((n) => n.computedStatus === 'learning').length,
+    unlocked: sortedNodes.filter((n) => n.computedStatus === 'unlocked').length,
+    locked: sortedNodes.filter((n) => n.computedStatus === 'locked').length,
+  };
+
   return {
     id: trackId,
     title,
+    shortTitle,
     description,
+    ...(group ? { group } : {}),
+    ...(groupLabel ? { groupLabel } : {}),
     order,
     href: `/notes/${trackId}/`,
     topoOrder,
@@ -373,14 +552,62 @@ function buildTrack(trackDirPath, trackId) {
       totalNodes: sortedNodes.length,
       totalEdges: edges.length,
       totalNotes: sortedNodes.reduce((sum, n) => sum + n.noteCount, 0),
-      counts: {
-        mastered: sortedNodes.filter((n) => n.computedStatus === 'mastered').length,
-        learning: sortedNodes.filter((n) => n.computedStatus === 'learning').length,
-        unlocked: sortedNodes.filter((n) => n.computedStatus === 'unlocked').length,
-        locked: sortedNodes.filter((n) => n.computedStatus === 'locked').length,
-      },
+      totalLabs: sortedNodes.filter((n) => n.hasLab).length,
+      totalWidgets: sortedNodes.filter((n) => Boolean(n.widget)).length,
+      hasPersonalProgress: counts.mastered > 0 || counts.learning > 0,
+      counts,
     },
   };
+}
+
+function linkCrossStageDependencies(tracks) {
+  const byFullKey = new Map();
+  const byNodeId = new Map();
+  const trackById = new Map();
+
+  for (const track of tracks) {
+    trackById.set(track.id, track);
+    for (const node of track.nodes) {
+      byFullKey.set(`${track.id}/${node.id}`, node);
+      if (!byNodeId.has(node.id)) {
+        byNodeId.set(node.id, node);
+      }
+    }
+  }
+
+  const errors = [];
+  for (const track of tracks) {
+    for (const node of track.nodes) {
+      for (const ref of node.crossPrereqs) {
+        const target = ref.includes('/') ? byFullKey.get(ref) : byNodeId.get(ref);
+        if (!target) {
+          errors.push(`[${track.id}] 节点 "${node.id}" 引用了不存在的跨阶段前置: "${ref}"`);
+          continue;
+        }
+        const targetTrack = trackById.get(target.trackId);
+        node.crossPrereqRefs.push({
+          trackId: target.trackId,
+          nodeId: target.id,
+          title: target.title,
+          titleEn: target.titleEn,
+          trackShortTitle: targetTrack.shortTitle,
+          href: target.href,
+        });
+        target.crossDependents.push({
+          trackId: track.id,
+          nodeId: node.id,
+          title: node.title,
+          titleEn: node.titleEn,
+          trackShortTitle: track.shortTitle,
+          href: node.href,
+        });
+      }
+    }
+  }
+
+  if (errors.length > 0) {
+    throw new Error(`跨阶段依赖校验失败:\n\n${errors.join('\n')}`);
+  }
 }
 
 export function buildDag(options = {}) {
@@ -405,8 +632,10 @@ export function buildDag(options = {}) {
       return a.id.localeCompare(b.id);
     });
 
+  linkCrossStageDependencies(tracks);
+
   const payload = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     tracks,
   };
 
@@ -430,9 +659,9 @@ if (isDirectExecution) {
     const data = buildDag({ rootDir: DEFAULT_ROOT, writeOutput: true });
     console.log('✓ DAG 校验通过，已生成 src/data/dag-tracks.json');
     for (const track of data.tracks) {
-      const { counts, totalNodes, totalEdges, totalNotes } = track.summary;
+      const { totalNodes, totalEdges, totalNotes, totalLabs, totalWidgets } = track.summary;
       console.log(
-        `  - [${track.id}] ${track.title.zhCN}: ${totalNodes} 节点 / ${totalEdges} 边 / ${totalNotes} 笔记 (已掌握 ${counts.mastered} · 学习中 ${counts.learning} · 已解锁 ${counts.unlocked} · 未解锁 ${counts.locked})`
+        `  - [${track.id}] ${track.title.zhCN}: ${totalNodes} 节点 / ${totalEdges} 边 / ${totalNotes} 篇文档 (Lab ${totalLabs} · 模拟器 ${totalWidgets})`
       );
     }
   } catch (err) {

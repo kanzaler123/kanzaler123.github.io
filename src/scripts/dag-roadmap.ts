@@ -264,6 +264,7 @@ document.querySelectorAll<HTMLElement>('[data-dag-roadmap]').forEach((root) => {
 
   if (!stageEl || !svgEl || !edgeGroup) return;
 
+  const isPublicMode = root.dataset.publicMode === 'true';
   const edges: EdgeSpec[] = JSON.parse(root.dataset.dagEdges ?? '[]');
   const prereqsMap = new Map<string, string[]>();
   const dependentsMap = new Map<string, string[]>();
@@ -323,7 +324,7 @@ document.querySelectorAll<HTMLElement>('[data-dag-roadmap]').forEach((root) => {
     for (const slot of slots) {
       const id = slot.dataset.nodeId!;
       const status = statusMap.get(id);
-      let tier: 'focus' | 'normal' | 'muted' = status === 'locked' ? 'muted' : 'normal';
+      let tier: 'focus' | 'normal' | 'muted' = !isPublicMode && status === 'locked' ? 'muted' : 'normal';
       if (activeId) {
         if (id === activeId || ancestors.has(id)) tier = 'focus';
         else if (directDeps.has(id)) tier = 'normal';
@@ -347,7 +348,7 @@ document.querySelectorAll<HTMLElement>('[data-dag-roadmap]').forEach((root) => {
         else if (edge.from === activeId) tier = 'primary';
         else tier = 'muted';
       } else {
-        tier = statusMap.get(edge.to) === 'locked' ? 'muted' : 'primary';
+        tier = !isPublicMode && statusMap.get(edge.to) === 'locked' ? 'muted' : 'primary';
       }
 
       el.dataset.edgeTier = tier;

@@ -30,6 +30,7 @@ const tracks = defineCollection({
     stageOrder: z.number().int().optional(),
     order: z.number().int().optional(),
     prereqs: z.array(z.string()).optional(),
+    crossPrereqs: z.array(z.string()).optional(),
     status: z.enum(['todo', 'learning', 'mastered']).optional(),
     deliverable: z.string().optional(),
   }),

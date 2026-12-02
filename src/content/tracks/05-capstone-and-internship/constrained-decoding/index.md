@@ -1,0 +1,398 @@
+---
+id: constrained-decoding
+title: 语法受限解码引擎
+titleEn: Constrained Decoding FSM
+stage: 交叉专题层
+stageEn: Cross-Stack Infra
+stageOrder: 1
+order: 2
+prereqs: []
+crossPrereqs: [structured-tool-call, continuous-batching]
+status: todo
+deliverable: 拆解 XGrammar 掩码重叠原理，手写极简 JSON Schema FSM LogitsProcessor 并实测吞吐开销
+---
+
+# 语法受限解码引擎
+
+> **定位**：依赖 Prompt 祈祷 + Pydantic 捕获异常重试来保障 Agent 工具调用 JSON 合法，不仅无法做到 100% 合规，还会触发高昂的多轮重试延迟。**Constrained Decoding（语法受限解码）** 将形式语言自动机直接下沉到推理引擎的采样层，在每步 Decode 精确封禁非法 Token，实现“首跳 100% 合法 + 微秒级零感知开销”。
+
+## 0. 5 分钟零基础直觉（生活类比 + 极简可跑玩具）
+
+- **一句话白话**：大模型每次吐字前都会给词表里十几万个候选词打分（Logits）；**语法受限解码**就是在模型抽签前的最后一微秒，把所有“接在后面会破坏 JSON 语法”的词分数强制改写成 $-\infty$（抽中概率 0%），逼着它 100% 吐出合法格式。
+- **生活类比（填表防错镂空尺 + 印章快进）**：
+  - 以前靠 Prompt 祈祷模型“请务必只输出 JSON，千万别写废话”，就像口头叮嘱小朋友在白纸上工整填表——稍微分心就会多写一句“好的，以下是 JSON：”导致程序解析崩溃重来。
+  - **语法掩码（FSM Logits Mask）** 就像盖在纸上的一块动态**镂空模板尺**：当前格子只允许填 `true` 或 `false`，尺子就把其余 128,000 个字全遮死，笔尖根本落不到非法位置；
+  - **Jump-Forward 快进** 更聪明：遇到表里印死的固定字段名（如 `","code":`），根本不用等小朋友一笔一画慢慢写，直接“啪”一下盖个印章整段跳过！
+- **极简可跑玩具（12 行纯 Python 演示 $-\infty$ 掩码如何秒杀高分乱码）**：
+
+```python
+import math
+vocab = ["{", "}", "true", "JUNK"]
+logits = [0.2, -1.0, 1.5, 99.0]             # 模型发疯给乱码 JUNK 打了全场最高分 99.0
+allowed = [True, False, False, False]       # 当前在 JSON 开头，只允许输出 '{'
+masked = [s if ok else -math.inf for s, ok in zip(logits, allowed)]
+best_tok = vocab[max(range(len(vocab)), key=lambda i: masked[i])]
+print("无掩码选出:", vocab[max(range(len(vocab)), key=lambda i: logits[i])])
+print("加掩码选出:", best_tok, "| 掩码后得分:", masked)
+```
+
+> 接下来进入 `§1` 与 `§2`，你将看到工业界 XGrammar 如何在 128K 超大词表下用“99% 离线预编译 + CPU/GPU 重叠”把这套镂空尺压缩到 `<40 μs`。
+
+## 1. 为什么必须解决它？（第一性原理与真实痛点）
+
+在生产级 Agent 系统中，只要使用 7B~32B 中小尺寸或 FP8/INT4 量化模型执行复杂嵌套 Tool Calling，自由生成就会频繁出现三大顽疾：
+
+1. **格式幻觉与重试雪崩**：多一层 Markdown 代码块包裹、漏掉闭合大括号、把 `int` 写成字符串或编造未声明的枚举值。一旦触发外层重试，整条多轮上下文重新排队，端到端延迟直接翻倍。
+2. **大词表朴素校验的性能灾难**：现代模型词表规模普遍达到 $|V| = 128\text{K}\sim 152\text{K}$（Llama-3 / Qwen2.5）。若每步 Decode 在 CPU 上逐个遍历 128K 个 Token 跑正则或 JSON 解析，单步耗时可达 **50~200 ms**，直接把 15 ms/token 的 GPU 解码拖垮成 CPU 瓶颈。
+3. **固定模板键名浪费大量 Decode 步数**：一次 Tool Call 中的 `{"thought": "`, `", "tool_name": "`, `", "arguments": {` 等确定性结构字符可能占到 30%~40% 的输出 Token，本不需要 GPU 逐个做昂贵的自回归前向推理。
+
+```mermaid
+flowchart LR
+    A["JSON Schema / Regex / EBNF"] --> B["离线语法编译器 (DFA / PDA)"]
+    B --> C["词表切分 (99% 上下文无关预计算 + 1% 上下文相关)"]
+    C --> D["CPU 异步掩码线程 (与 GPU Forward 重叠)"]
+    E["GPU Transformer Decode Forward"] --> F["Logits Bitmask 融合 (非法置 -inf)"]
+    D --> F
+    F --> G{"唯一确定转移链?"}
+    G -->|"是 (Jump-Forward)"| H["压缩 FSM 快进跳过多步 Decode"]
+    G -->|"否"| I["正常采样并推进自动机状态"]
+    H --> E
+    I --> E
+```
+
+## 2. 核心原理深挖
+
+### 2.1 形式语言编译管线：DFA vs CFG + PDA
+
+不同复杂度的结构化协议对应不同的乔姆斯基文法层级：
+
+- **正则表达式 / 扁平 JSON Schema → 确定性有限自动机（DFA / FSM）**：状态集合 $Q$ 有限且可在请求到达前完全展开。只需在运行时维护单个整型状态 `state_id`，查表即可获得合法转移集合，开销最低。
+- **任意递归嵌套 JSON / SQL / Python → 上下文无关文法（CFG / EBNF）+ 下推自动机（PDA）**：正则无法匹配任意深度的括号配对（泵引理决定）。因此必须编译为带显式调用栈的 PDA，每当进入子规则（如嵌套对象或数组）时压栈，闭合时弹栈。
+
+### 2.2 分词边界错位难题（Tokenization Misalignment）
+
+为什么不能直接在字符级过滤输出？因为 LLM 的输出单位是 **BPE Subword Token**，而语法规则定义在 **字节 / 字符级**，两者存在严重错位：
+
+- **跨终结符 Token**：词表中常见 `": "`、`"},\n  \""`、`true,` 这类同时跨越冒号、引号、逗号甚至换行的超级 Token。若只按单个语法终结符切分就会误杀高频 Token，导致生成概率分布严重畸变。
+- **半截 Token**：一个多字节 UTF-8 中文字符或长关键字（如 `false` 被拆成 `fa` + `lse`）在单个 Token 内部尚未到达语法终结态，但仍是合法的中间前缀。
+
+**正确解法（前缀自动机离线索引）**：对词表中的每个 Token $v \in V$，将其解码为原始字节串 $s_v$；在状态 $q$ 下，从 $q$ 出发逐字节驱动自动机转移，只要中途不落入死态（Dead State），即判定 $v$ 在状态 $q$ 下合法，并将其计入位图 `mask[q][v] = 1`。
+
+### 2.3 XGrammar 的三大极致优化（从 50 ms 压到 < 40 μs）
+
+`mlc-ai/xgrammar` 之所以成为 vLLM 与 SGLang 的默认受限解码引擎，核心在于解决了 CFG+PDA 在 128K 词表上的速度瓶颈：
+
+1. **上下文无关 vs 上下文相关 Token 切分**：
+   - 对 PDA 的任意当前栈顶规则位置 $p$，词表中 **99%+ 的 Token** 仅凭当前局部规则就能确定是否合法（**Context-Independent Tokens**），无需查看调用栈下层！这部分在语法编译期预计算为紧凑的 **Adaptive Token Mask**（根据稀疏度自适应存成位图或 Token ID 列表）。
+   - 只有极少数（<1%，如 `}`、`]`、`,` 等可能触发弹栈的边界 Token）属于 **Context-Dependent Tokens**，在运行时结合当前 PDA 栈动态检查。每步 CPU 需动态判断的 Token 数从 128,000 暴降到几百个！
+2. **持久化执行栈（Persistent Execution Stack）**：采用树形共享节点存储 PDA 栈帧，支持 $O(1)$ 压栈/弹栈、多分支并行展开与 Speculative Decoding 拒绝后的零拷贝状态回滚。
+3. **CPU-GPU 异步重叠（Mask Overlap）**：在第 $t$ 步 GPU 执行 Transformer Forward（耗时通常 10~30 ms）的**同时**，CPU 后台线程基于第 $t-1$ 步已采样的 Token 推进自动机并算好第 $t$ 步的位图掩码（< 40 μs），Forward 结束瞬间只需一次极轻量的 CUDA Bitmask Kernel 把非法 Logits 置为 $-\infty$。端到端 ITL 几乎零额外开销！
+
+### 2.4 Jump-Forward Decoding 与模型推理质量保护
+
+- **Jump-Forward / Compressed FSM Decoding（SGLang）**：当自动机进入确定性链条（例如生成完 `thought` 闭合引号后，下一步必然依次输出 `, "tool_name": "`）时，引擎不逐个 Token 做 Decode，而是沿着 FSM 单出边一路快进提取整段确定字符串，将其重新 Tokenize 后作为一个小型 Prefill 块直接写入 KV Cache，直接省下 5~15 步 Decode。
+- **警惕“语法牢笼”损害推理质量**：实证研究表明，若 Schema 强迫模型第 1 个 Token 就直接吐最终分类标签或复杂参数，剥夺了模型用自然语言展开思维链（CoT）的空间，任务准确率会显著下滑。**工程铁律**：在 Agent Tool Schema 中将 `"reasoning"` / `"thought"` 设为首字段（自由字符串），或采用两阶段语法（先自由思考至 `</think>`，再无缝切换进严格 JSON Schema）。
+
+## 3. 工程实战与最小可运行代码
+
+下面是一份纯 Python + PyTorch 可直接运行的极简 JSON Schema FSM `LogitsProcessor`：完整实现了**字符级状态机 → BPE 词表离线预索引 → 位掩码施加 → Jump-Forward 确定性快进**，并内置微秒级开销压测（零外部权重依赖即可直接运行验证）。
+
+```python
+"""极简 JSON FSM LogitsProcessor + Jump-Forward 解码演示（可直接运行）。"""
+import json
+import time
+from dataclasses import dataclass, field
+import torch
+
+
+@dataclass
+class CharDFA:
+    """最小字符级 DFA，支持固定键值 JSON: {"tool":"(calc|search)","arg":"[a-z0-9_]+"}"""
+    transitions: dict[int, dict[str, int]] = field(default_factory=dict)
+    accept_states: set[int] = field(default_factory=set)
+
+    @classmethod
+    def build_tool_json_dfa(cls) -> "CharDFA":
+        dfa = cls()
+        s = 0
+        # 1) 固定前缀 '{"tool":"'
+        for ch in '{"tool":"':
+            dfa.transitions.setdefault(s, {})[ch] = s + 1
+            s += 1
+        # 2) 枚举分支: calc | search
+        branch_start = s
+        end_tool = 100
+        for name, base in [("calc", 20), ("search", 40)]:
+            cur = branch_start
+            for i, ch in enumerate(name):
+                nxt = end_tool if i == len(name) - 1 else base + i
+                dfa.transitions.setdefault(cur, {})[ch] = nxt
+                cur = nxt
+        # 3) 固定中段 '","arg":"'
+        s = end_tool
+        for ch in '","arg":"':
+            dfa.transitions.setdefault(s, {})[ch] = s + 1
+            s += 1
+        # 4) 参数正文 [a-z0-9_]+
+        arg_loop = s + 1
+        valid_arg_chars = "abcdefghijklmnopqrstuvwxyz0123456789_"
+        for ch in valid_arg_chars:
+            dfa.transitions.setdefault(s, {})[ch] = arg_loop
+            dfa.transitions.setdefault(arg_loop, {})[ch] = arg_loop
+        # 5) 固定结尾 '"}'
+        close_1 = arg_loop + 1
+        close_2 = arg_loop + 2
+        dfa.transitions.setdefault(arg_loop, {})['"'] = close_1
+        dfa.transitions.setdefault(close_1, {})["}"] = close_2
+        dfa.accept_states.add(close_2)
+        return dfa
+
+    def step_string(self, state: int, text: str) -> int | None:
+        cur = state
+        for ch in text:
+            nxt = self.transitions.get(cur, {}).get(ch)
+            if nxt is None:
+                return None
+            cur = nxt
+        return cur
+
+    def jump_forward(self, state: int) -> tuple[str, int]:
+        """沿唯一出边压缩快进，返回确定性字符串与新状态。"""
+        out: list[str] = []
+        cur = state
+        while len(self.transitions.get(cur, {})) == 1 and cur not in self.accept_states:
+            ch, nxt = next(iter(self.transitions[cur].items()))
+            out.append(ch)
+            cur = nxt
+        return "".join(out), cur
+
+
+class MiniFSMLogitsProcessor:
+    def __init__(self, dfa: CharDFA, id_to_token: list[str], eos_id: int) -> None:
+        self.dfa = dfa
+        self.vocab_size = len(id_to_token)
+        self.eos_id = eos_id
+        # 1) 离线构建词表级状态转移图，并反向 BFS 剪除无法抵达接受态的死胡同分支
+        all_states = set(dfa.transitions.keys()) | dfa.accept_states
+        rev_adj: dict[int, set[int]] = {}
+        raw_edges: dict[int, list[tuple[int, int]]] = {st: [] for st in all_states}
+        for st in all_states:
+            for tid, piece in enumerate(id_to_token):
+                if tid == eos_id or not piece:
+                    continue
+                nxt = dfa.step_string(st, piece)
+                if nxt is not None:
+                    raw_edges[st].append((tid, nxt))
+                    rev_adj.setdefault(nxt, set()).add(st)
+        live, queue = set(dfa.accept_states), list(dfa.accept_states)
+        while queue:
+            cur = queue.pop()
+            for prev in rev_adj.get(cur, ()):
+                if prev not in live:
+                    live.add(prev)
+                    queue.append(prev)
+        # 2) 为所有可达活状态预编译 State -> Valid Token Boolean Mask
+        self.state_masks: dict[int, torch.Tensor] = {}
+        self.token_next_state: dict[tuple[int, int], int] = {}
+        for st in live:
+            mask = torch.zeros(self.vocab_size, dtype=torch.bool)
+            if st in dfa.accept_states:
+                mask[eos_id] = True
+            for tid, nxt in raw_edges[st]:
+                if nxt in live:
+                    mask[tid] = True
+                    self.token_next_state[(st, tid)] = nxt
+            self.state_masks[st] = mask
+
+    def apply_mask(self, state: int, logits: torch.Tensor) -> torch.Tensor:
+        mask = self.state_masks[state].to(logits.device)
+        return logits.masked_fill(~mask, float("-inf"))
+
+
+def demo_and_bench() -> None:
+    # 模拟含单字符回退与跨符号 BPE Token（如 '","arg":"', '"}'）的词表
+    vocab = ["<eos>", "{", "}", '"tool"', ":", '"', "calc", "search", '","arg":"', "foo", "bar", "_1", '"}', "BAD_JSON", "```"]
+    dfa = CharDFA.build_tool_json_dfa()
+    proc = MiniFSMLogitsProcessor(dfa, vocab, eos_id=0)
+
+    # 1) 100 次随机噪声 Logits 采样，验证 100% 合法 JSON + Jump-Forward
+    torch.manual_seed(42)
+    valid_cnt, total_steps_normal, total_steps_jf = 0, 0, 0
+    for use_jf in (False, True):
+        for _ in range(100):
+            state, text = 0, ""
+            while state not in dfa.accept_states:
+                if use_jf:
+                    jumped, state = dfa.jump_forward(state)
+                    text += jumped
+                    if state in dfa.accept_states:
+                        break
+                logits = torch.randn(len(vocab))
+                masked = proc.apply_mask(state, logits)
+                tid = int(torch.distributions.Categorical(logits=masked).sample())
+                if tid == 0:
+                    break
+                text += vocab[tid]
+                state = proc.token_next_state[(state, tid)]
+                if use_jf:
+                    total_steps_jf += 1
+                else:
+                    total_steps_normal += 1
+            obj = json.loads(text)
+            assert obj["tool"] in ("calc", "search") and len(obj["arg"]) > 0
+            if not use_jf:
+                valid_cnt += 1
+    # 2) 微基准：查表掩码耗时
+    logits = torch.randn(len(vocab))
+    t0 = time.perf_counter()
+    for _ in range(10000):
+        _ = proc.apply_mask(0, logits)
+    avg_us = (time.perf_counter() - t0) * 1e6 / 10000
+    print(f"JSON 合规率: {valid_cnt}/100 (100%) | 平均步数: 普通={total_steps_normal/100:.1f} vs Jump-Forward={total_steps_jf/100:.1f} | 掩码耗时={avg_us:.1f} us/step")
+
+
+if __name__ == "__main__":
+    demo_and_bench()
+```
+
+## 4. 融通精讲：开源书 × 公开课 × 标杆源码 × 论文合流
+
+### 4.1 多源知识融通（统一视角与关键洞察）
+
+将 `dottxt-ai/outlines`、`mlc-ai/xgrammar` 与 `sgl-project/sglang` 放到同一套形式语言 × 推理引擎协同视角下观察，现代语法受限解码的演进本质上是对**三道核心系统瓶颈**的逐层击穿：
+
+1. **文法表达能力瓶颈（FSM/DFA vs CFG/PDA）**：`Outlines` 将正则表达式和 JSON Schema 编译为确定性有限自动机（DFA），在扁平结构下查表复杂度为 $O(1)$，但受泵引理限制无法原生表达任意深度的递归嵌套 JSON、SQL 或编程语言语法（强行展开嵌套深度会导致状态空间指数爆炸）。`XGrammar` 升级为字节级上下文无关文法（CFG/EBNF）+ 下推自动机（PDA），原生覆盖任意递归嵌套结构与复杂 Tool Calling Schema。
+2. **128K 词表在线校验瓶颈（全表遍历 → 99% 离线预计算位图）**：朴素 CFG 解析器每步需对 $|V|\approx 128\text{K}\sim 152\text{K}$ 个 BPE Token 逐一试跑自动机，单步 CPU 耗时 50–200 ms，远超 GPU 前向本身。`XGrammar` 的决定性突破在于发现：**在任意 PDA 栈顶规则位置，词表中超过 99% 的 Token 的合法性完全不依赖调用栈下层上下文**（Context-Independent Tokens），可离线编译为紧凑的自适应位掩码；运行时仅需对不到 1% 的跨规则边界 Token（Context-Dependent Tokens）查栈验证，将每步 CPU 掩码开销直接压至 **$<40\,\mu\text{s}$**。
+3. **端到端解码步数与延迟瓶颈（CPU-GPU 异步重叠 + Jump-Forward 快进）**：
+   - **异步掩码重叠**：有效单步耗时满足
+
+     $$
+     T_{\text{step}}^{\text{eff}} = \max\!\left(T_{\text{gpu\_fwd}},\; T_{\text{cpu\_mask}}\right) + T_{\text{bitmask\_kernel}}
+     $$
+
+     由于 $T_{\text{cpu\_mask}}<40\,\mu\text{s}\ll T_{\text{gpu\_fwd}}\approx 10\text{–}30\text{ ms}$，只要在后台线程与 GPU Forward 重叠推进自动机状态，外显 ITL 增量几乎归零。
+   - **压缩 FSM 快进（SGLang Jump-Forward）**：Tool Calling JSON 中固定键名与结构符号（如 `{"status": "`, `", "arguments": {`）往往占输出 Token 的 $f_{\text{det}}\approx 25\%\text{–}40\%$。沿唯一出边链确定性快进后将整段字符串作为微型 Prefill 一次性回填 KV Cache，把 $k$ 次内存带宽受限的 Decode 折叠为 1 次算力密集的 Prefill，**让受限解码在宏观上反而比自由解码更快**。
+
+#### 三大标杆受限解码引擎架构对比
+
+| 维度 | `dottxt-ai/outlines` | `mlc-ai/xgrammar` | `sgl-project/sglang`（XGrammar + Compressed FSM） |
+| :--- | :--- | :--- | :--- |
+| **底层形式自动机** | Regex → Interegular DFA（纯 FSM） | 字节级 EBNF / CFG + **持久化 PDA 栈** | 生产默认挂 XGrammar，正则/确定性子图融合压缩 FSM |
+| **递归嵌套 JSON / 代码语法** | 需人为截断嵌套深度（易状态爆炸） | **原生支持任意递归嵌套**与完整 JSON Schema | 完整继承 XGrammar 表达力 |
+| **128K 词表每步 CPU 开销** | 查表 $O(1)$（但首编构建慢，纯 Python 需秒级） | **$<40\,\mu\text{s}$**（99%+ 上下文无关预编译 + <1% 查栈） | **近零感知开销**（重叠调度器完全藏进 GPU Forward） |
+| **Jump-Forward 确定性快进** | 早期实验支持，与批处理引擎解耦较松 | 引擎侧聚焦高速掩码，配合调度器触发快进 | **深度内建**：跨边界重分词防分布漂移 + 微型 Prefill 回填 KV |
+| **投机解码（Speculative）兼容性** | 状态回退需拷贝/重放 | 持久化树形栈支持 **$O(1)$ 零拷贝 `Rollback`** | 支持多步回滚与高并发 Continuous Batching 协同 |
+
+### 4.2 标杆源码深度拆解（模块路径、核心机制与工程取舍）
+
+#### 1) `mlc-ai/xgrammar`：99% 词表静态切分、持久化栈与位掩码融合
+
+精读核心 C++ 源码路径即可吃透微秒级受限解码的全部底层机关：
+
+- **离线词表切分与自适应压缩（`cpp/grammar_compiler.cc`、`cpp/compiled_grammar_impl.h`）**：
+  - 编译 JSON Schema / EBNF 为字节级有限状态机集合后，编译器对每个规则位置 $p$ 离线模拟全部 128K BPE Token 的字节串转移：若某个 Token 在当前规则内部即落入死态（必非法）或完全留在当前规则内未触碰规则退出边（必合法），即归入 **Context-Independent Tokens**（实测占 128K 词表的 **99%+**）；只有可能触碰规则末尾并引发 PDA 弹栈（如 `}`、`]`、`,`、闭合引号 `"` 等）的极少数 Token（**<1%**）被标记为 **Context-Dependent Tokens**。
+  - 为压低内存占用，`AdaptiveTokenMask` 根据单个规则位置的合法 Token 稀疏度自动选型：稠密时存原始 `int32` Bitset（128K 词表仅占 $\lceil 128256/32\rceil \times 4\text{ B} \approx 16\text{ KB}$），极稀疏时直接存排序后的 Accepted Token ID 列表，极稠密时存 Rejected Token ID 列表。
+- **持久化执行栈与回滚（`cpp/grammar_matcher.cc`、`cpp/support/persistent_stack.h`）**：
+  - PDA 的调用栈不采用扁平 `std::vector` 深拷贝，而是以<strong>父指针共享节点树（Persistent Execution Stack）</strong>维护多个并行解析分支。`AcceptToken` 推进状态、`FillNextTokenBitmask` 合并静态预计算位图与动态查栈结果（仅校验那几百个上下文相关 Token），`Rollback(num_tokens)` 只需将栈顶历史指针回退 $k$ 步即可完成 $O(1)$ 恢复——这直接打通了与 Speculative Decoding 拒绝回退的兼容。
+- **GPU 位掩码融合与编译缓存取舍**：
+  - CPU 产出的压缩位掩码（`[batch_size, ceil(|V|/32)]` 的 `int32` 张量）异步拷贝至 GPU，由轻量化 CUDA Kernel `apply_token_bitmask_inplace` 在 $<10\,\mu\text{s}$ 内按位将非法 Logits 置为 $-\infty$。
+  - **关键工程取舍**：复杂嵌套 JSON Schema 的首次编译仍需 10–100 ms CPU 时间，因此生产服务必须以 `schema_hash` 为键维护跨请求 `CompiledGrammar` 缓存池；同时注意 BPE 特殊控制符（EOS/Tool 停止符）必须准确接入接受态，否则模型在 JSON 闭合后无法停止生成。
+
+#### 2) `dottxt-ai/outlines`：JSON Schema → Regex → DFA 离线索引范本
+
+- **核心阅读路径**：`outlines/fsm/json_schema.py`（`build_regex_from_schema` 递归将 JSON Schema 字段类型、必填项、枚举和顺序约束翻译为正则表达式）、`outlines/fsm/guide.py`（`RegexGuide` 与 `create_states_mapping` 离线遍历词表建立 `dfa_state -> allowed_token_ids` 哈希索引）。
+- **核心教学价值与取舍**：代码结构极度直观，是亲手理解“BPE 跨符号 Token 如何沿字符级 DFA 转移”与“离线索引把在线验证降为 $O(1)$ 查表”的最佳入口；但在生产侧，纯 DFA 面对递归 Schema、大型正则并集或超长字符串约束时状态数易膨胀，且缺少持久化 PDA 栈，因此主流推理引擎普遍将其作为正则轻场景后端，而将复杂 JSON/CFG 切换至 `XGrammar`。
+
+#### 3) `sgl-project/sglang`：异步重叠调度与 Jump-Forward 跨边界重分词
+
+- **核心阅读路径**：`python/sglang/srt/constrained/xgrammar_backend.py`（`XGrammarGrammarBackend` 负责后台编译缓存，`XGrammarGrammar` 封装 `fill_vocab_mask` 与 `try_jump_forward`）与 `python/sglang/srt/managers/scheduler.py`（Zero-Overhead Overlap Scheduler 在 GPU 执行当前 Batch Forward 时于 CPU 线程提前准备下一轮位掩码）。
+- **Jump-Forward 隐蔽工程陷阱（Retokenization Boundary Hazard）**：
+  - 当自动机检测到唯一确定路径（例如闭合上一个字段引号后紧跟 `", "arguments": {"`）并快进拼接字符串时，**不能直接把快进字符串独立 Tokenize 后粗暴拼到旧 Token 序列末尾**！因为 BPE 分词对边界敏感，直接拼接可能拆碎原本会被合并的高频跨符号 Token（如 `","`），产生训练分布从未见过的碎片 Token 序列（Out-of-Distribution Tokenization），导致后续参数生成质量暴跌。
+  - SGLang 的正确解法是：在快进前检查末尾若干 Token 的字符边界，连同确定性字符串一起做<strong>局部重分词（Retokenization）</strong>并在必要时回退 1–2 个边缘 KV 槽位，再以单个微型 Prefill 块一次性写回准确 KV Cache。
+  - **工程取舍**：Jump-Forward 在固定键名密集的 Tool Calling 中可节省 20%–40% Decode 步数；但当请求处于极短单字段输出或开启激进投机解码时，重分词与 Prefill 插入的调度同步成本可能抵消收益，需按输出结构密度开关控制。
+
+### 4.3 核心论文精要与复现桥梁
+
+1. **XGrammar（2024，`arXiv:2411.15100`）— *XGrammar: Flexible and Efficient Structured Generation Engine for Large Language Models***（Dong et al.）
+   - **核心问题**：如何在不牺牲上下文无关文法（CFG/EBNF）通用表达力的前提下，把 128K 大词表的受限解码单步开销从几十毫秒压缩至微秒级，使其在生产推理引擎中实现零吞吐损失。
+   - **核心机制**：提出四大技术协同——① 词表静态切分（99%+ Context-Independent 离线 `AdaptiveTokenMask` + <1% Context-Dependent 在线查栈）；② 字节级 PDA 与树形持久化执行栈（$O(1)$ 分支与回滚）；③ 跨请求语法编译缓存与子规则复用；④ CPU 异步掩码计算与 GPU Transformer Forward 流水线重叠。
+   - **定量洞察与单卡复现桥梁**：单步 CPU 掩码生成延迟 **$<40\,\mu\text{s}$**，较传统 CFG 受限解码提速高达 **100×**，在端到端 LLM 服务中吞吐开销接近于零。可对照本节点第 3 节 `MiniFSMLogitsProcessor` 完成 Lab 1（在 151K 真实 Qwen2.5 词表上对比在线遍历 vs 离线位图预计算），并在 Lab 2 中实测 SGLang/vLLM XGrammar 后端的合规率、ITL 增量与 `thought` 首字段准确率保护效果。
+2. **Outlines（2023，`arXiv:2307.09702`）— *Efficient Guided Generation for Large Language Models***（Willard & Louf）
+   - **核心问题**：形式化定义字符级正则/FSM 与 Subword BPE 词表之间的对齐语义，证明可将每步合法 Token 检索从 $O(|V|)$ 降至 $O(1)$ 查表。
+   - **关键洞察与复现桥梁**：揭示了“不能粗暴封禁跨符号 BPE Token”这一概率分布保真原则；结合本节点第 3 节的反向 BFS 死胡同剪枝代码即可直观复现其状态→词表索引构建全过程。
+3. **SGLang Compressed FSM（NeurIPS 2024）— *Efficient Execution of Structured Language Model Programs***（Zheng et al.）
+   - **核心机制**：压缩 FSM 合并单出边状态实现 **Jump-Forward Decoding**，将确定性语法模板从逐 Token Decode 转化为一次微型 Prefill，配合局部重分词维持模型原生分布。
+   - **定量洞察与复现桥梁**：在结构化 JSON 抽取与多字段 Tool Calling 基准上可将端到端解码吞吐提升 1.5×–3×；本节点第 3 节脚本已内置普通逐 Token 采样 vs `jump_forward()` 平均步数对比，可直接扩展接入真实单卡 SGLang 验证。
+
+#### 跨阶段知识网络衔接
+
+- **上层工具调用协议**：衔接 [`structured-tool-call`](/notes/01-agent-infra-basics/structured-tool-call/)，理解为什么生产 Agent 必须把 Schema 设计（`thought` 前置 / 严格枚举 / 两阶段 `</think>` 切换）与底层 XGrammar 联调，而非单靠外层重试。
+- **推理引擎实战底座**：衔接 [`vllm-sglang-lab`](/notes/03-ai-infra-basics/vllm-sglang-lab/)，在单卡部署时显式开启 `--grammar-backend xgrammar` 并用 `/metrics` 监控编译耗时与 ITL。
+- **下游融合项目集成**：在 [`capstone-build`](/notes/05-capstone-and-internship/capstone-build/) 中把 XGrammar 接入 Agent Gateway，彻底消灭多轮工具调用格式错误导致的重试长尾。
+
+### 4.4 融通溯源速查（按需深挖）
+
+| 类型 | 来源 | 已融通的核心要点 | 按需深挖入口 |
+| :--- | :--- | :--- | :--- |
+| 标杆源码 + 论文 | **XGrammar** · 2024（`arXiv:2411.15100`） | 99% 上下文无关词表预编译位图、`AdaptiveTokenMask`、持久化 PDA 栈与 CPU-GPU 重叠（$<40\,\mu\text{s}$） | [`mlc-ai/xgrammar`](https://github.com/mlc-ai/xgrammar)（`cpp/grammar_matcher.cc` / `compiled_grammar_impl.h`） |
+| 教学源码 + 论文 | **Outlines** · 2023（`arXiv:2307.09702`） | JSON Schema → Regex → Interegular DFA 与 BPE 词表离线索引、FSM vs PDA 边界对比 | [`dottxt-ai/outlines`](https://github.com/dottxt-ai/outlines)（`outlines/fsm/guide.py` / `json_schema.py`） |
+| 生产引擎 + 论文 | **SGLang** · NeurIPS '24 | Compressed FSM Jump-Forward 确定性快进、边界重分词防分布漂移与异步重叠集成 | [`sgl-project/sglang`](https://github.com/sgl-project/sglang)（`srt/constrained/xgrammar_backend.py`） |
+
+## 5. 知识掌握清单
+- [ ] 理解采样层 `logits[~mask] = -inf` 相比外层 Prompt+重试的本质区别与适用边界
+- [ ] 能清晰区分 DFA（正则/扁平 JSON）与 CFG+PDA（嵌套 JSON/代码语法）的表达能力差异
+- [ ] 能解释 BPE 分词边界错位问题，并推导 `State -> Valid Token Bitset` 离线预索引构建算法
+- [ ] 讲清 XGrammar 上下文无关/相关 Token 切分（99% vs 1%）与持久化栈如何将掩码开销压到微秒级
+- [ ] 讲清 CPU 异步掩码计算与 GPU Transformer Forward 的流水线重叠（Overlap）时序
+- [ ] 理解 SGLang Jump-Forward Decoding 的触发条件、KV Cache 回填方式以及对 Tool Calling 的提速机理
+- [ ] 掌握避免“语法牢笼”损伤推理质量的 Schema 设计规范（`thought` 前置 / 两阶段解码）
+
+## 6. 动手 Lab / 实战任务
+
+> **内置 Red→Green Kata 速跑（Tier 0 纯 CPU）**：先跑 `python scripts/run-labs.py --node constrained-decoding` 观察红灯（`TODO`），在 `labs/exercise.py` 实现 JSON FSM 预编译位掩码与 Jump-Forward 确定性快进直到全绿，再用 `--mode bugs` 复现 `0.0` 误掩码与非法输出故障（参考实现见 `labs/solution.py`）。
+
+### Lab 1：接入真实 HuggingFace Tokenizer 升级你的 FSM LogitsProcessor
+- **执行步骤**：把第 3 节的 `MiniFSMLogitsProcessor` 接入真实小模型（如 `Qwen/Qwen2.5-0.5B-Instruct` 151K 词表），分别测试：① 每步在线遍历全词表（朴素法）；② 离线预计算位图索引（缓存法），在复杂 Tool Call Schema 上生成 100 条结果并校验 JSON Schema。
+- **定量验收标准**：离线预计算版 100/100 通过 Pydantic 校验；单步 CPU 掩码延迟相比朴素在线遍历下降 **≥ 100×**（压至 **< 1 ms/step**），并记录首次编译索引耗时与内存占用。
+
+### Lab 2：单卡 vLLM / SGLang 实测 XGrammar 端到端收益
+- **执行步骤**：在单卡 SGLang 或 vLLM（显式指定 XGrammar 后端）上构造 100 条多层嵌套 Tool Calling 请求，对比三组策略：① 自由生成（无重试）；② 自由生成 + 失败 Pydantic 重试（最多 3 次）；③ XGrammar 受限解码（分别测 `thought` 前置 vs 无 `thought` 字段）。
+- **定量验收标准**：输出对照表涵盖**语法合规率、任务语义准确率、P50/P95 端到端延迟、Decode 吞吐（tok/s）**；验证 XGrammar 语法合规率达 **100%** 且纯 Decode 吞吐损失 **< 5%**，同时量化对比 `thought` 前置对任务准确率的保护幅度。
+
+## 7. 过关自检题（含折叠参考要点）
+
+1. **在词表规模 128K 的模型上，朴素受限解码为什么会彻底拖垮 GPU 吞吐？XGrammar 用哪三招把开销压到几乎为零？**
+
+<details><summary>参考思路与定量要点</summary>
+
+- **瓶颈根源**：GPU 单步 Decode 往往只需 10~25 ms；若每步在 CPU 上遍历 128K Token 跑语法解析器，单步 CPU 开销高达 50~200 ms，GPU 严重空转。
+- **XGrammar 三板斧**：① **词表拆分**：99%+ 上下文无关 Token 离线编译为紧凑 Adaptive Token Mask，每步动态校验 Token 数从 128K 降至几百；② **持久化栈（Persistent Stack）**：树形共享 PDA 栈支持 $O(1)$ 分支与零拷贝回滚；③ **CPU-GPU 重叠**：CPU 掩码准备完全藏在 GPU Transformer 前向计算窗口里，单步净增延迟压到几十微秒以内。
+
+</details>
+
+2. **BPE 分词器的“跨符号 Token”（如 `"},\n  \""`）在构建语法掩码时会带来什么坑？如果简单禁止所有跨符号 Token 会发生什么？**
+
+<details><summary>参考思路与定量要点</summary>
+
+- **坑点**：语法规则定义在字符级，但一个 BPE Token 可能连续跨越多个自动机状态，甚至在某个状态走到一半停在中间节点。
+- **禁止跨符号 Token 的后果**：模型训练时高频见过的组合 Token 被人为抹零，概率质量被迫转移到罕见单字符 Token 上，不仅拉长输出 Token 数（增加 Decode 步数与 KV 显存），还会扭曲模型原有的条件概率分布，导致生成退化或重复。正确做法是在字符级 DFA/PDA 上模拟整段 Token 字节串的状态转移。
+
+</details>
+
+3. **Jump-Forward Decoding 在什么条件下触发？快进写入的确定性字符串为什么不能直接忽略 KV Cache？**
+
+<details><summary>参考思路与定量要点</summary>
+
+- **触发条件**：当前自动机状态仅存在唯一合法字符转移链路（非接受态且出度为 1），典型如 JSON 固定键名 `", "arguments": {"`。
+- **必须回填 KV Cache**：快进只是跳过逐 Token 采样，后续生成的参数值仍需对这些固定键名做 Attention。因此引擎会把快进出的整段字符串重新 Tokenize，在下一步作为微型 Prefill 一次性前向写入 KV Cache（利用矩阵乘高算术强度），从而把 $k$ 次内存带宽受限的 Decode 合并成 1 次极快的 Prefill。
+
+</details>
+
+4. **受限解码保证了 100% 语法正确，但它会不会拉低 Agent 的真实任务成功率？工程上如何规避？**
+
+<details><summary>参考思路与定量要点</summary>
+
+- **确实可能拉低质量**：两类常见伤害——① **剥夺思维链空间**（要求首 Token 直接输出枚举答案或复杂参数，模型来不及推理）；② **Tokenization 边界强扭**（不合理的正则强制切碎常见词导致概率畸变）。
+- **规避方案**：① 在工具 Schema 中始终保留首字段 `"thought"` / `"plan"` 允许自由文本推理，再约束后续 `"tool_name"` 与 `"arguments"`；② 对支持 `<think>...</think>` 的推理模型采用两阶段文法，仅在闭合思考标签后开启严格 JSON 约束；③ 约束尽量贴近模型微调时的原生 Tool Call 格式模板。
+
+</details>

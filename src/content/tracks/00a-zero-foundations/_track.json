@@ -1,0 +1,20 @@
+{
+  "title": {
+    "en": "Stage 0A · Zero-to-Dev & Systems Intuition",
+    "zhCN": "阶段 0A · 零基础编程与系统启蒙"
+  },
+  "shortTitle": {
+    "en": "00A · Zero Basics",
+    "zhCN": "00A · 零基础启蒙"
+  },
+  "description": {
+    "en": "Shell, Git, uv, Python engineering, binary/float representation, HTTP/JSON LLM APIs, CPU vs GPU intuition, and debugging.",
+    "zhCN": "终端、Git 与 Python 工程语法、二进制/浮点与存储延迟、HTTP/JSON 大模型调用、CPU vs GPU 直觉与单测排错。"
+  },
+  "group": "foundation",
+  "groupLabel": {
+    "en": "Zero-to-Hero Ramp",
+    "zhCN": "零基础起跑梯"
+  },
+  "order": 1
+}

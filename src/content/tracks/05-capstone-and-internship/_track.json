@@ -1,0 +1,20 @@
+{
+  "title": {
+    "en": "Stage 5 · Convergence & Capstone",
+    "zhCN": "阶段 5 · 融合项目与实战"
+  },
+  "shortTitle": {
+    "en": "05 · Convergence",
+    "zhCN": "05 · 融合与实战"
+  },
+  "description": {
+    "en": "Agentic prefix & KV cache co-design, constrained decoding FSMs, Agentic RL infra, end-to-end capstone benchmarking, and system design.",
+    "zhCN": "Agent 前缀与 KV 协同、语法受限解码引擎、Agentic RL 基础设施、端到端融合项目压测与系统设计。"
+  },
+  "group": "convergence",
+  "groupLabel": {
+    "en": "Convergence & Prep",
+    "zhCN": "跨方向融合"
+  },
+  "order": 8
+}

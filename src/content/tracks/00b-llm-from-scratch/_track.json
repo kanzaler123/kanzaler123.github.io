@@ -1,0 +1,20 @@
+{
+  "title": {
+    "en": "Stage 0B · Math Intuition & LLM from Scratch",
+    "zhCN": "阶段 0B · 数学直觉与从零手写 LLM"
+  },
+  "shortTitle": {
+    "en": "00B · LLM Scratch",
+    "zhCN": "00B · 手写大模型"
+  },
+  "description": {
+    "en": "Matrix/probability intuition, micrograd autograd from scratch, BPE tokenization, self-attention with RoPE, modern Transformer, and mini-LLM training/sampling.",
+    "zhCN": "矩阵与交叉熵直觉、手写 micrograd 自动微分、BPE 分词、自注意力与 RoPE、现代 Transformer（GQA/SwiGLU）与最小 LLM 训推闭环。"
+  },
+  "group": "foundation",
+  "groupLabel": {
+    "en": "Zero-to-Hero Ramp",
+    "zhCN": "零基础起跑梯"
+  },
+  "order": 2
+}

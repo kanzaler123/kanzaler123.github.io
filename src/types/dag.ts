@@ -2,6 +2,7 @@ import type { LocalizedText } from '../content/site';
 
 export type RawStatus = 'todo' | 'learning' | 'mastered';
 export type ComputedStatus = 'mastered' | 'learning' | 'unlocked' | 'locked';
+export type TrackGroup = 'foundation' | 'agent' | 'ai' | 'convergence';
 
 export interface DagNoteRef {
   fileName: string;
@@ -10,6 +11,41 @@ export interface DagNoteRef {
   isIndex: boolean;
   href: string;
   entryId: string;
+}
+
+export interface DagWidgetMeta {
+  id:
+    | 'gpu-memory-hierarchy'
+    | 'roofline-calculator'
+    | 'kv-paged-simulator'
+    | 'continuous-batching-sim'
+    | 'agent-runtime-sim'
+    | 'float-bit-explorer'
+    | 'autograd-dag-sim'
+    | 'attention-heatmap-sim'
+    | 'event-loop-lag-sim'
+    | 'cpu-cache-line-sim'
+    | 'virtual-mem-mmu-sim'
+    | 'torch-compile-graph-sim'
+    | 'online-softmax-tiler'
+    | 'zero-4d-parallel-sim'
+    | 'dualpipe-moe-sim'
+    | 'quant-spec-curve-sim'
+    | 'pd-disagg-router-sim'
+    | 'mcp-a2a-inspector'
+    | 'context-budget-sim'
+    | 'grpo-loss-mask-sim';
+  title: string;
+  subtitle: string;
+}
+
+export interface DagCrossRef {
+  trackId: string;
+  nodeId: string;
+  title: string;
+  titleEn: string;
+  trackShortTitle: LocalizedText;
+  href: string;
 }
 
 export interface DagNode {
@@ -25,11 +61,16 @@ export interface DagNode {
   order: number;
   prereqs: string[];
   dependents: string[];
+  crossPrereqs: string[];
+  crossPrereqRefs: DagCrossRef[];
+  crossDependents: DagCrossRef[];
   rawStatus: RawStatus;
   computedStatus: ComputedStatus;
   deliverable: string;
   href: string;
   noteCount: number;
+  hasLab: boolean;
+  widget?: DagWidgetMeta;
   notes: DagNoteRef[];
 }
 
@@ -50,7 +91,10 @@ export interface DagStageGroup {
 export interface DagTrack {
   id: string;
   title: LocalizedText;
+  shortTitle: LocalizedText;
   description: LocalizedText;
+  group?: TrackGroup;
+  groupLabel?: LocalizedText;
   order: number;
   href: string;
   topoOrder: string[];
@@ -61,6 +105,9 @@ export interface DagTrack {
     totalNodes: number;
     totalEdges: number;
     totalNotes: number;
+    totalLabs: number;
+    totalWidgets: number;
+    hasPersonalProgress: boolean;
     counts: Record<ComputedStatus, number>;
   };
 }
