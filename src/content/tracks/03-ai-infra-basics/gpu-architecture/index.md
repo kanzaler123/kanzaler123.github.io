@@ -43,6 +43,14 @@ print(f"朴素搬运元素数 = {2*N**3:,} | {T}x{T} 分块搬运 = {2*N**3//T:,
   2. **SRAM vs HBM**：手边极快但极小的“工作台篮子” vs 楼外极大但很慢的“主仓库”；
   3. **合并访存（Coalescing）**：32 人读连续地址合为一车拉走，跳过地址就会拆成 32 趟空跑。
 
+### 0.4 初学者最易踩中的 3 个认知误区（Myth vs Reality）
+
+| 常见误区（Myth） | 生产真相（Reality） | 忽视它的直接后果 |
+| :--- | :--- | :--- |
+| **误区 1**：“CUDA/Triton 算子优化的目标就是把 SM Occupancy（占用率）拉到 100%。” | **Occupancy 只是隐藏延迟的手段，而非目的！** 每个 SM 仅有 4 个 Warp Scheduler，只要常驻 25%–50% 的活跃 Warp 配合单线程指令级并行（ILP）就足以掩盖 HBM/SRAM 延迟；盲目压低每线程寄存器去硬凑 100% Occupancy 会触发 **Register Spilling（溢出到本地/片外显存）**，性能瞬间腰斩！ | 强行加 `--maxrregcount=32` 或缩小 Tile 后，Occupancy 从 37.5% 涨到 100%，但 GEMM/FlashAttention 实测 TFLOPS 反跌 45%！ |
+| **误区 2**：“在 PyTorch 里测 GPU 算子带宽，直接给 8 MiB 张量跑 `y.copy_(x)` 并用 `time.perf_counter()` 计时就行。” | 两大测量致命失真：① 不加 `torch.cuda.synchronize()` 测到的只是 ~15 µs 的 CPU Kernel 入队时间（算出几万 GB/s 假数据）；② 8 MiB × 2 = 16 MiB 完全装得进 RTX 4090 的 72 MiB L2 Cache（或 H100 的 50 MiB L2），测出来的是 **L2 伪带宽**而非真实 HBM/GDDR 带宽！ | 拿虚假的 3,200 GB/s 带宽做 Roofline 标定，导致后续整套推理系统容量估算与瓶颈归因全部跑偏。 |
+| **误区 3**：“RTX 4090 官方标注 Tensor Core 330 TFLOPS（甚至 660 TFLOPS 稀疏），我的 PyTorch BF16 GEMM 才跑 150 TFLOPS 说明代码没调优。” | 660 TFLOPS 是 2:4 结构化稀疏宣传口径，330 TFLOPS 是 **FP16 累加器**峰值；消费级 Ada 芯片（AD102）在工业界默认高精度 **BF16/FP16 + FP32 累加**路径下，硬件峰值被锁死在 **165.2 TFLOPS**！实测 150 TFLOPS 已经吃满物理上限的 **90.8%**！ | 对着已经逼近物理极限的 cuBLAS GEMM 浪费整周时间瞎折腾，而真正该优化的是上游的 Memory-bound 算子和 Launch 气泡。 |
+
 ## 1. 为什么必须解决它？（第一性原理与真实痛点）
 
 现代大语言模型推理和训练面临的根本物理矛盾是**算力膨胀远快于显存带宽增长（Memory Wall）**。以 NVIDIA H100 SXM5 为例，其 BF16 Tensor Core 理论算力高达 **989 TFLOPS**，而片外 HBM3 显存带宽仅为 **3.35 TB/s**。这意味着 GPU 每从 HBM 搬运 1 字节 BF16 数据，计算单元就已经有能力完成约 **295 次浮点运算**；如果你的代码只是把数据从 HBM 读进来做一两次乘加就写回（例如朴素的 Elementwise 算子或 Batch=1 的 Decode），99% 以上的 Tensor Core 都在干等数据。
@@ -148,6 +156,101 @@ $$
 2. **Shared Memory Bank Conflict**：Shared Memory 在物理上划分为 **32 个等宽 Bank**（每 Bank 宽 4 字节），地址按 `bank_id = (byte_addr / 4) % 32` 轮转映射。若同 Warp 的多个线程访问同一 Bank 的**不同地址**，访问会被串行化（最坏 32 路冲突延迟暴涨 32×）。经典解法是矩阵转置 Tile 声明为 `tile[32][33]`（Padding +1 列）或使用 XOR Swizzling 错开 Bank。
 3. **分支发散（Warp Divergence）**：若同 Warp 内 32 线程遇到 `if (tid % 2 == 0) A(); else B();`，由于 SIMT 指令发射器单周期只能广播一条指令，硬件必须先用掩码 `0x55555555` 执行 `A()`（偶数线程干活、奇数线程空转），再用 `0xAAAAAAAA` 执行 `B()`，吞吐直接腰斩。应尽量让分支条件按 Warp 粒度对齐（如 `if ((tid / 32) % 2 == 0)`）。
 
+---
+
+### 2.5 全过程硬件数值推演（Worked Numerical Walkthrough：Occupancy 木桶 × 32-Bank 冲突消除 × 128B 合并事务）
+
+#### 推演 1：H100 SXM5 单 SM 资源木桶与 Occupancy 精确手算
+H100 单 SM 物理配额：`Max Warps = 64`（2,048 线程）、`Max Blocks = 32`、`Register File = 65,536 × 32-bit`（按 Warp 256 寄存器粒度分配）、`Max Configurable SRAM = 228 KiB`。对比两个真实内核配置：
+
+| Kernel 配置 | Block 线程数 (`Warps`) | 每线程寄存器 | 每 Block SRAM | 寄存器上限 Block | SRAM 上限 Block | Warp 上限 Block | 最终 `Blocks/SM` | 理论 Occupancy | 工程点评 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **A: 标准 VectorAdd / Norm** | `256` (`8`) | `32` | `0 KiB` | $\lfloor 65536/8192 \rfloor = 8$ | `32` | $\lfloor 64/8 \rfloor = 8$ | **`8`** (`64 Warps`) | **100.0%** | 需极高活跃 Warp 隐藏 HBM 延迟 |
+| **B: CUTLASS / FA3 重型 Tile** | `256` (`8`) | `168` | `96 KiB` | $\lfloor 65536/(256 \times 168) \rfloor = 1$ | $\lfloor 228/96 \rfloor = 2$ | `8` | **`1`** (`8 Warps` -> 调 `128` 线程可放 `2` Blocks) | **12.5%–25.0%** | 靠大 Tile 数据复用 + WGMMA/TMA 异步隐藏，实测 **>90% SOL**！ |
+
+> **寄存器粒度陷阱**：硬件寄存器并非按单线程精细切分，而是按 **Warp（32 线程）且向上取整到 256 的倍数**分配！若某 Kernel 每线程用 65 个寄存器（只多 1 个！），单 Warp 占用从 `32 × 64 = 2048` 跳涨至 `2304`，导致单 SM 驻留 Warp 数瞬间跨崖下跌！
+
+#### 推演 2：Shared Memory 32-Bank Conflict 地址推导与 `+1` Padding / XOR Swizzle 消除
+设 `float tile[32][32]` 存放在连续 Shared Memory 中，每个 `float` 占 4 字节，Bank 编号为 $\text{bank}(r, c) = (r \cdot 32 + c) \bmod 32$：
+- **按行读取**（固定 $r=0$，$c = \text{tid} \in [0, 31]$）：$\text{bank}(0, c) = c \bmod 32 = \{0, 1, \dots, 31\}$ $\implies$ **32 个线程命中 32 个不同 Bank，0 冲突，1 周期完成！**
+- **按列读取（矩阵转置 / GEMM B 瓦片）**（固定 $c=0$，$r = \text{tid} \in [0, 31]$）：$\text{bank}(r, 0) = (32r) \bmod 32 = \mathbf{0}$ $\implies$ **全部 32 个线程撞死在 Bank 0，爆发最坏 32-Way Bank Conflict，延迟暴涨 32×！**
+- **解法 A（`+1` Padding：`float tile[32][33]`）**：
+
+  $$
+  \text{bank}(r, c) = (32r + r + c) \bmod 32 = (r + c) \bmod 32
+  $$
+
+  当固定 $c=0$、$r \in [0, 31]$ 时，Bank 变为 $\{0, 1, \dots, 31\}$ —— **32-Way 冲突直接归零**，仅多耗 `3.1%` SRAM！
+- **解法 B（零额外空间的 XOR Swizzle — CUTLASS / FlashAttention 标配）**：
+  写/读时把列索引映射为 $c' = c \oplus r$（按位异或），物理数组仍保持严格 2 的幂 `tile[32][32]`（利于 Tensor Core `ldmatrix` 16B 对齐！）：
+  - 行访问（$r=5, c \in [0,31]$）：$c \oplus 5$ 仍是 $[0, 31]$ 的双射置换 → **0 冲突**；
+  - 列访问（$c=0, r \in [0,31]$）：$0 \oplus r = r$ → **Bank $\{0..31\}$，0 冲突且 0 字节 Padding 浪费！**
+
+#### 推演 3：128B Sector 合并访存与 400 ns 延迟隐藏账本
+在 H100（$\beta = 3.35\text{ TB/s}, L \approx 450\text{ ns}, 132\text{ SM}$）上打满 HBM 带宽所需的全卡在途访存字节数为：
+
+$$
+\text{Bytes in Flight} = 3.35 \times 10^{12} \times 4.5 \times 10^{-7} = \mathbf{1.507\text{ MB}} \implies \frac{1507\text{ KB}}{132\text{ SM}} = \mathbf{11.4\text{ KB/SM}}
+$$
+
+每个 Warp 发起 1 条 128B（`float4` 向量化可达 512B！）合并访存事务，单 SM 只需约 **23–90 个并发在途事务**即可喂饱 HBM3 通道——这就是为何高带宽算子必须优先用 `float4`（16B/thread）向量化加载。
+
+---
+
+### 2.6 GPU 微架构性能诊断决策树与硬件计数器矩阵
+
+```mermaid
+flowchart TD
+    Start["运行 Nsight Compute (ncu) 体检目标 CUDA/Triton 算子"] --> SOL{"查看 SOL Compute% 与 SOL Memory%？"}
+    SOL -->|"Memory% >= 75%"| Mem["已撞 HBM 带宽墙：优化方向是减少总搬运量（Kernel Fusion / 量化 / SRAM Tiling）"]
+    SOL -->|"Compute% >= 75%"| Comp["已撞算力屋顶：优化方向是切更低精度（FP8/FP4 Tensor Core）或算法降 FLOPs"]
+    SOL -->|"两者均 < 50%（病态低效区！）"| Stall{"检查 Warp Stall Top-1 原因与访存效率？"}
+    Stall -->|"Global Sector 效率 < 50%"| FixCoal["非合并跨步访存：重排线程步长让相邻 tid 读连续 128B + 用 float4 向量化"]
+    Stall -->|"Shared Bank Conflict 高"| FixBank["32-Bank 冲突：加 tile[32][33] Padding 或 XOR Swizzle (col ^ row)"]
+    Stall -->|"Local Memory > 0 字节"| FixSpill["Register Spilling 寄存器溢出：缩小 Tile/展开度 或降低局部变量存活期"]
+    Stall -->|"Stall Long Scoreboard 高且 Grid Blocks < SM 数"| FixOcc["延迟未隐藏或 Wave Quantization：拆分 Grid 铺满 SM（如 Split-K / Split-KV）+ 提 ILP"]
+    Stall -->|"Kernel 单次 < 10us（Launch-bound）"| FixLaunch["CPU 派发气泡：上 CUDA Graph 或算子融合"]
+```
+
+---
+
+### 2.7 真实生产事故现场与排障诊断手册（War Stories & Debugging Playbook）
+
+#### 事故 1：微基准张量小于 72 MiB L2 Cache，在 RTX 4090 上测出“3,400 GB/s 假显存带宽”误导容量规划
+
+- **① 事故现象与真实日志**：
+  某团队在做单卡部署评估时，写了段 10 行 PyTorch 脚本对 `16 MiB` 张量循环拷贝 100 次测显存带宽，报告单卡带宽高达 `3,420 GB/s`（官方物理上限才 `1,008 GB/s`！），据此乐观承诺单卡 7B 模型能跑 `240 tok/s`，上线后实测只有 `58 tok/s`：
+  ```text
+  [BAD BENCH] tensor=16 MiB (R+W=32 MiB < 72 MiB L2!) -> 0.0098 ms -> Fake BW = 3,421 GB/s!
+  [FIXED BENCH] tensor=512 MiB (R+W=1024 MiB >> L2!)   -> 1.158 ms  -> True GDDR6X BW = 884.3 GB/s (87.7% peak)
+  ```
+- **② 底层根因链**：RTX 4090 片上 L2 Cache 高达 72 MiB（H100 为 50 MiB）。重复迭代中 `16 MiB` 的输入输出全部常驻 L2，压根没走片外显存总线！
+- **③ 一线诊断命令**：
+  ```bash
+  # 用 Nsight Compute 核验真实 DRAM 字节 vs L2 命中率（命中率 >90% 即未打穿 L2！）
+  ncu --metrics dram__bytes.sum,lts__t_sector_hit_rate.pct python gpu_microbench.py
+  ```
+- **④ 生产修复与防回归 CI 门禁**：带宽微基准单张量必须严格 `>= 4 × L2_cache_size`（或像 `triton.testing.do_bench` 一样在每次迭代前分配 `256 MiB` 哑张量做 `zero_()` 冲刷 L2 Cache），并在标定报告中强制附带 `实测/理论 <= 95%` 合理性校验。
+
+#### 事故 2：自定义算子局部变量过多引发 `Register Spilling`，`ncu` 抓出隐形本地显存写爆性能跌 3.8×
+
+- **① 事故现象与真实日志**：
+  工程师手写了一个融合算子，为了省 Shared Memory 把每线程局部数组开成了 `float tmp[64]` 并用动态下标索引 `tmp[k]`。代码顺利编译运行、Occupancy 看起来也不差，但实测有效带宽只有 `230 GB/s`（不到 A100 的 12%）：
+  ```text
+  [PTXAS -v] Used 255 registers, 256 bytes spill stores, 384 bytes spill loads!
+  [NCU] l1tex__t_sectors_pipe_lsu_mem_local_op_ld.sum = 18,432,000 (MASSIVE LOCAL MEM TRAFFIC!)
+  ```
+- **② 底层根因链**：GPU 寄存器不支持运行期动态寻址（`tmp[k]` 当 `k` 非编译期常量时无法映射到寄存器编号），且 64+ 局部标量超出了单线程最大 255 个寄存器的硬上限；编译器被迫把整个数组溢出（Spill）到 **Local Memory**（物理上就在慢速 L1/L2/HBM 里！），每步内循环都在疯狂读写片外显存！
+- **③ 一线诊断命令**：编译 CUDA 时加 `-Xptxas -v`（Triton 导出 `kernel.asm["ptx"]` 搜索 `.local` 指令），或用 `ncu --metrics l1tex__t_sectors_pipe_lsu_mem_local_op_ld.sum,l1tex__t_sectors_pipe_lsu_mem_local_op_st.sum` 秒杀定位。
+- **④ 生产修复与防回归 CI 门禁**：给循环加 `#pragma unroll` 让下标成为编译期常量、缩小单线程累加寄存器尺寸或改用 Shared Memory，并在 CI 性能门禁中硬断言 `spill_stores == 0` 且 `spill_loads == 0`。
+
+#### 事故 3：非对齐 Grid 遭遇 **Wave Quantization（尾波效应）**，把 Batch 从 132 涨到 133 耗时反而暴涨 1.85×
+
+- **① 事故现象与真实日志**：
+  在 132 个 SM 的 H100 上运行某自定义 1-CTA/SM 的重型 GEMM Kernel：`M` 对应 `132` 个 Tile 时耗时 `0.42 ms`；业务把输入微涨 1 行变成 `133` 个 Tile 时，耗时突然跳涨到 **`0.79 ms`（+88%！）**。
+- **② 底层根因链**：单个 SM 一次最多常驻 1 个该 CTA，132 个 Tile 恰好在 **1 个 Wave** 内铺满 132 个 SM 并行算完；第 133 个 Tile 溢出形成**第 2 个 Wave**——此时 131 个 SM 彻底空转干等那 1 个 SM 跑完第 133 个 Tile，耗时几乎翻倍！
+- **③ 生产修复与防回归 CI 门禁**：尽量将 `M, N` 或推理 CUDA Graph 桶尺寸对齐到 SM 数或 Tile 整数倍，对小 Tile 数大 $K$ 矩阵采用 **Split-K / Stream-K** 动态切分把计算均匀铺满全部 SM，消灭尾波空转！
+
 ## 3. 工程实战与最小可运行代码
 
 下面的单卡微基准脚本 `gpu_microbench.py` 直接在 PyTorch 中测量：（1）本机 GPU 物理档案；（2）超大张量拷贝的实测显存带宽（刻意超过 L2 容量以打穿缓存）；（3）大尺寸 BF16/FP16 Tensor Core 实测 TFLOPS；（4）合并访存与跨步访存的真实带宽断崖。
@@ -204,6 +307,24 @@ def main():
 if __name__ == "__main__":
     main()
 ```
+
+#### 预期真机定量输出参考表（Expected Quantitative Output Across GPUs）
+
+| 测试项 | RTX 4090 (24G, 1008 GB/s, 165.2 TF*) | A100 SXM4 (80G, 2039 GB/s, 312 TF) | H100 SXM5 (80G, 3350 GB/s, 989 TF) | 达标体检线 |
+| :--- | :---: | :---: | :---: | :--- |
+| **512 MiB `copy_` 实测带宽** | `840–910 GB/s` | `1,650–1,820 GB/s` | `2,750–3,020 GB/s` | 达到理论峰值 **80%–90%** |
+| **8192×8192 连续行归约 vs 跨步列归约** | ~`820 GB/s` vs ~`120–260 GB/s` | ~`1,620 GB/s` vs ~`280–520 GB/s` | ~`2,680 GB/s` vs ~`450–850 GB/s` | 跨步访存显著掉速（非合并惩罚） |
+| **8192³ BF16 GEMM 实测算力** | `138–155 TFLOPS` | `250–285 TFLOPS` | `780–890 TFLOPS` | 达到稠密理论峰值 **80%–92%** |
+
+#### GPU 架构体检与算子开发 8 项核对清单
+- [ ] 是否明确区分了本卡的 **Dense 稠密算力**、**FP32 累加限速（如 4090 165.2 TF）** 与 2:4 稀疏宣传值？
+- [ ] 微基准测 HBM 带宽时是否确保单张量 `>= 4 × L2 Cache` 并使用 `torch.cuda.Event` + `synchronize()`？
+- [ ] Global Load/Store 是否保证同 Warp 32 线程访问连续 128B 地址（合并访存）且尽可能使用 `float4` 向量化？
+- [ ] Shared Memory 是否通过 `+1` Padding 或 XOR Swizzle 消除 32-Bank 冲突？
+- [ ] `__syncthreads()` 是否绝对不写在存在部分线程跳过的条件分支内（防 GPU 永久死锁）？
+- [ ] 核查 `-Xptxas -v` / `ncu` 确认 `Local Memory Spill == 0` 字节，无隐形寄存器溢出？
+- [ ] 理解 Occupancy 与寄存器/SRAM 复用的权衡，不盲目追求 100% Occupancy 而牺牲 Tile 大小？
+- [ ] Grid 启动维度是否留意 SM 数量整除对齐与 Wave Quantization，小 Batch 长 $K$ 时考虑 Split-K / Split-KV？
 
 ## 4. 融通精讲：开源书 × 公开课 × 标杆源码 × 论文合流
 
@@ -270,13 +391,16 @@ if __name__ == "__main__":
 | 教材与评测 | *PMPP* 4th Ed. & LeetGPU | Ch. 1–6 系统硬件理论与在线真卡 Transpose/Reduction 带宽实战 | [leetgpu.com](https://leetgpu.com) |
 
 ## 5. 知识掌握清单
-- [ ] 能脱口而出 CPU（低延迟）与 GPU（高吞吐、零开销 Warp 切换）在晶体管预算上的本质差异
-- [ ] 牢记 `Grid → Thread Block (CTA) → Warp (32 Threads) → Thread` 到 GPU / SM / Warp Scheduler / Tensor Core 的硬件映射
-- [ ] 熟知 RTX 4090、A100、H100 的 SM 数量、显存带宽、BF16 稠密算力与片上 SRAM 容量量级
-- [ ] 能用 Little's Law 推算打满 HBM 带宽所需的在途字节数，并理解 Occupancy 的三项资源约束
-- [ ] 讲清楚 128B 合并访存（Coalescing）与 32-Bank Shared Memory 冲突的物理机制及 Padding 解法
-- [ ] 理解 SIMT 分支发散（Warp Divergence）为何使吞吐减半以及 Warp 对齐分支的规避策略
-- [ ] 能独立使用 `torch.cuda.Event`（含 Warmup 与 `synchronize`）无偏差地测量 GPU 真实带宽与 TFLOPS
+- [ ] **[L1]** 能脱口而出 CPU（低延迟）与 GPU（高吞吐、零开销 Warp 切换）在晶体管预算上的本质差异
+- [ ] **[L1]** 牢记 `Grid → Thread Block (CTA) → Warp (32 Threads) → Thread` 到 GPU / SM / Warp Scheduler / Tensor Core 的硬件映射
+- [ ] **[L1]** 熟知 RTX 4090、A100、H100 的 SM 数量、显存带宽、BF16/FP8 稠密算力、L2 与片上 SRAM 容量量级（含 4090 FP32 累加 165.2 TF 坑）
+- [ ] **[L2]** 能用 Little's Law 推算打满 HBM 带宽所需的在途字节数（如 H100 ~1.5 MB / 11.4 KB per SM），并手算 Occupancy 的三项资源木桶
+- [ ] **[L2]** 讲清楚 128B 合并访存（Coalescing）与 32-Bank Shared Memory 冲突的物理机制，以及 `tile[32][33]` Padding 与 XOR Swizzle (`col ^ row`) 两种解法
+- [ ] **[L2]** 理解 SIMT 分支发散（Warp Divergence）为何使吞吐减半以及 Warp 对齐分支的规避策略
+- [ ] **[L2]** 理解 `__syncthreads()` 放在部分线程分支内的死锁机理，以及 `Register Spilling` 落盘到 Local Memory 的性能灾难
+- [ ] **[L3]** 能独立使用 `torch.cuda.Event`（含 Warmup、L2 击穿与 `synchronize`）无偏差地测量 GPU 真实带宽与 TFLOPS
+- [ ] **[L3]** 掌握 Nsight Compute (`ncu`) 四大核心体检指标（SOL Compute/Memory%、Warp Stall、Global Sector 效率、Shared Bank Conflict）
+- [ ] **[L3]** 理解 Wave Quantization（尾波效应）与 Split-K / Split-KV 对消除 SM 闲置的核心意义
 
 ## 6. 单卡动手 Lab
 > **TDD Kata 快速入口**：先在 `./labs/exercise.py` 补全 SM Occupancy、128B 合并访存与分块流量模型，再运行 `python scripts/run-labs.py --node gpu-architecture`（`--mode bugs` 可演练寄存器断崖与跨步访存故障）。
@@ -295,6 +419,11 @@ if __name__ == "__main__":
 1. 修改 `gpu_microbench.py`，让 `y.copy_(x)` 的单张量大小从 `1 MiB` 按 2 倍递增扫到 `512 MiB`，打印每个尺寸的有效带宽（GB/s），用 `matplotlib` 画出 `Tensor Size vs Effective Bandwidth` 阶梯曲线。
 2. **预期现象**：当 `2 * Tensor Size` 小于本机 L2 Cache 容量时，有效带宽会出现一个明显的高原平台（2–5× HBM 带宽）；跨过 L2 容量阈值后骤降至 HBM/GDDR 真实带宽。
 3. 将结果图表和结论记录在 `./labs/gpu_profile_report.md` 中，作为后续 Roofline 章节的基准标定数据。
+
+### Stretch Challenges（底层硬件进阶挑战）
+1. **Challenge 1 · 矩阵转置 32-Bank Conflict 消除真机验证**：在 LeetGPU 或本地 CUDA 写 3 个版本的 `4096×4096` 矩阵转置（Naive 非合并写 → Shared `tile[32][32]` 32-way 冲突 → Shared `tile[32][33]` / XOR Swizzle 零冲突），对比有效带宽从 ~150 GB/s 爬坡至理论值 85%+，并用 `ncu` 验证 Bank Conflict 计数器清零。
+2. **Challenge 2 · Wave Quantization 阶梯锯齿曲线实测**：固定 `N=4096, K=4096`，将 BF16 GEMM 的 `M` 按 `128` 步长从 `128` 扫到 `4096`，记录每次 `TFLOPS` 并找出耗时发生明显台阶跳变的 SM 尾波位置。
+3. **Challenge 3 · 通关 `srush/gpu-puzzles` Puzzles 1–14**：完成从 1D Map、越界 Guard、Shared Memory 同步到 Puzzle 14 分块 GEMM 的全部 14 关，并总结每关对应的硬件不变量。
 
 ## 7. 过关自检题（含折叠参考要点）
 
@@ -336,5 +465,46 @@ GPU 依靠 **SM 上驻留海量 Warp 的零开销上下文切换（Hardware Mult
 <details><summary>参考思路与定量要点</summary>
 
 这是 Ada Lovelace 消费级芯片（AD102）的**硬件累加精度限速策略**：RTX 4090 的 BF16/FP16 Tensor Core 在使用 **FP16 累加器**时理论稠密算力为 330.3 TFLOPS，但在使用 **FP32 累加器**（为防止大矩阵乘加溢出与精度退化，PyTorch/cuBLAS 的 BF16/FP16 默认路径均为 FP32 累加）时被硬件砍半至 **165.2 TFLOPS**。因此 150 TFLOPS 已经达到 165.2 TFLOPS 硬件上限的 **~91%**，属于极高利用率，而非代码写差了。（对比数据中心卡 A100/H100，其 FP16/BF16 Tensor Core 在 FP32 累加下全速运行，无此砍半限制。）
+
+</details>
+
+5. **【L2 · SRAM 冲突消除】在 `float tile[32][32]` 中，按列读取 `tile[tid][col]` 会发生 32-way Shared Memory Bank Conflict。请解释为什么 `tile[32][33]`（+1 Padding）与 XOR Swizzle（`tile[r][c ^ r]`）都能把冲突降为 0，以及为什么现代 Tensor Core 算子（CUTLASS / FA3）更偏爱 XOR Swizzle？**
+
+<details><summary>参考思路与定量要点</summary>
+
+- **`+1` Padding 原理**：行步长从 32 变为 33 后，`bank(r, c) = (33r + c) % 32 = (r + c) % 32`，固定列 `c` 遍历 `r=0..31` 刚好落入 32 个互不相同的 Bank（0 冲突）。
+- **XOR Swizzle 原理**：对固定 `r`，`c ^ r` 是 `[0, 31]` 的双射；对固定 `c`，`c ^ r` 也是 `[0, 31]` 的双射，因此行读与列读都 0 冲突。
+- **为何 Tensor Core 偏爱 XOR Swizzle**：① 零额外 SRAM 浪费（当单 Block 吃紧 228 KB 时省下 3%–6% 极其珍贵）；② 严格保持 16-byte / 128-byte 地址对齐，完美兼容 Hopper TMA 异步张量拷贝和 `ldmatrix` 128-bit 向量指令，而 `+1` Padding 会破坏 16B 对齐导致无法直接走向量指令！
+
+</details>
+
+6. **【L2/L3 · 硬件排障审计】你在 `ncu` 报告里看到某个手写 CUDA 算子呈现：`SOL Compute = 18%`、`SOL Memory = 22%`、`Achieved Occupancy = 88%`、`Long Scoreboard Stall = 15%`、`Local Memory Stores = 412 MB`、`Global Load Sector Efficiency = 25%`。请 1 分钟内诊断出全部 2 个根因并给出修改优先级。**
+
+<details><summary>参考思路与关键要点</summary>
+
+1. **头号根因 — Register Spilling（`Local Memory Stores = 412 MB`）**：尽管 Occupancy 高达 88%，但大量局部数组被编译器溢写到了慢速 Local Memory（物理落盘 L1/L2/HBM），制造巨量额外隐形访存！**修复**：检查 `-Xptxas -v`、展开动态下标数组或移入 Shared Memory、允许合理增多寄存器并接受 Occupancy 降至 50%。
+2. **二号根因 — 严重非合并全局访存（`Global Load Sector Efficiency = 25%`）**：每搬运 128B 只有 32B 是有效数据，白白浪费 75% 显存总线带宽！**修复**：调整线程 `threadIdx.x` 映射方向使其沿最内层连续维度访存，并使用 `float4` 向量化读写。
+
+</details>
+
+7. **【L3 · Staff 级 3 轮连环压测追问】假设你是 GPU 性能工程师，拿到一块全新的下一代加速器（标称 2,000 TFLOPS FP8 / 1,000 TFLOPS BF16、4.8 TB/s HBM3e、144 SM、每 SM 256 KB SRAM、64 MB L2），面试官连续三轮追问：**
+   - **Turn 1**：上机第一天没有任何现成文档，你如何设计一套 30 分钟内跑完的硬件摸底微基准套件，精确标定出该卡的真实 HBM 带宽、L2 容量与带宽、BF16/FP8 算力以及 `NVLink` 双向带宽？
+   - **Turn 2**：你的团队正在写一个自定义长上下文 Decode Attention 算子，发现在 `Batch=4, KV_Heads=8` 时 `ncu` 报告 `SOL Memory` 只有 `19%`，而同卡大 Tensor `copy_` 能跑到 `88%`——从 SM 调度架构解释为什么会这么慢，怎么改 Grid 设计瞬间翻倍？
+   - **Turn 3**：如果把单卡 144 SM 扩展到 8 卡 NVLink（单向 900 GB/s）和 64 卡 InfiniBand（单向 50 GB/s），请对比卡内 HBM、NVLink 与 IB 的三级「算力/带宽比」，解释为什么这个剪刀差直接决定了 TP、PP、DP/EP 各自只能放在哪一层？
+
+<details><summary>参考思路与 Staff 级三轮连环应答框架</summary>
+
+- **Turn 1（30 分钟四项真机标定法）**：
+  - ① **L2 容量与带宽阶梯扫频**：用 `y.copy_(x)` 从 `1 MiB` 倍增扫至 `1 GiB`（配 `cudaEvent` + 冲刷 L2），曲线从高位平台断崖跌落的拐点即为真实 L2 容量（~64 MB），`>= 512 MiB` 处的稳定值即真实 HBM3e 带宽（预期 ~4.1–4.3 TB/s）；
+  - ② **稠密算力标定**：跑 `M=N=K=8192/16384` BF16 与 FP8 GEMM 剔除 Warmup 与降频，测真实稳定 TFLOPS（预期 ~82%–90% 标称值）；
+  - ③ **核发射开销标定**：循环发射 10,000 个空 Kernel 测单次 CPU Launch 延迟（通常 5–15 µs）；
+  - ④ **互联标定**：跑 `nccl-tests` `all_reduce_perf` 测机内 NVLink 有效总线带宽（`busbw`）与跨机 IB 带宽。
+- **Turn 2（SM 利用率不足 + Split-KV 破局）**：
+  - `Batch=4 × KV_Heads=8 = 32` 个 Thread Block，但全卡有 **144 个 SM**！这意味着整整 `112 / 144 = 77.8%` 的 SM 彻底空转在睡大觉，仅凭 32 个 SM 根本发不出足够并发在途字节去喂饱 4.8 TB/s HBM3e（由 Little's Law，全卡需要 >2 MB 在途字节）！
+  - **解法**：沿历史 KV 序列长度维引入 **Split-KV / FlashDecoding**，把每条长序列劈成 `S_splits = 8` 段，Grid 瞬间膨胀到 `4 × 8 × 8 = 256` 个 Block 铺满全部 144 个 SM（最后加极轻量 Stage 2 LSE 合并），有效带宽立刻从 19% 飙升至 75%+！
+- **Turn 3（三级算力/带宽剪刀差定死并行拓扑）**：
+  - ① 卡内 HBM（BF16）：$1000 / 4.8 \approx \mathbf{208\text{ FLOPs/B}}$；
+  - ② 机内 NVLink（单向 0.9 TB/s）：$1000 / 0.9 \approx \mathbf{1,111\text{ FLOPs/B}}$（带宽窄 5.3×）——每层需要两次高频 AllReduce 的 **Tensor Parallel（TP=8）** 只能被严格锁在机内 NVLink 域；
+  - ③ 跨机 IB（单向 0.05 TB/s）：$1000 / 0.05 = \mathbf{20,000\text{ FLOPs/B}}$（比 HBM 窄 **96×**！）——跨机只能放通信算术强度极高的 **Pipeline Parallel（每 stage 仅传少量激活 P2P）**、**Data Parallel / FSDP（按整步梯度分摊通信）** 以及带节点限制路由的 **Expert Parallel**！
 
 </details>

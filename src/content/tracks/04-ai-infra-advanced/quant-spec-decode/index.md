@@ -44,6 +44,16 @@ print(f"投机解码 (alpha={alpha}, gamma={gamma}): 每轮平均吐 {exp_tokens
   2. **Batch 收益拐点**：W4A16 只省带宽不加倍算力，小 Batch 狂飙 3×，大 Batch 进计算区后会被 BF16/FP8 反超；
   3. **修改版拒绝采样**：接受概率 $\min(1, p/q)$ + 残差分布 $\text{norm}(\max(0, p-q))$ 补采，数学上 100% 无损。
 
+### 0.4 初学者常见误区（Myth vs Reality）
+
+| 常见误区（Myth） | 工程真相（Reality） |
+| :--- | :--- |
+| **误区 1**：W4A16（AWQ / GPTQ）把权重压到 1/4，因此在所有并发和长 Prompt Prefill 下都比 BF16/FP8 快得多。 | W4A16 只压低了 HBM 带宽读取量，真正计算仍需反量化走 **$1\times$ FP16 Tensor Core**！因此一旦批次越过 $B^*_{\text{W4A16}} \approx \frac{1}{4} T^*_{\text{BF16}}$（约 50–74）进入计算受限区，W4A16 反而因反量化开销被 BF16 追平、被 $2\times$ 算力的 **FP8 W8A8** 反超 2 倍！ |
+| **误区 2**：投机解码让廉价小模型先猜字，最终生成质量肯定会稍微向小模型妥协、出现轻微精度退化。 | **数学上 100% 严格无损！** 只要严格执行修改版拒绝采样（$\min(1, p/q)$ + 残差分布 $\text{norm}(\max(0, p-q))$ 补采），每个位置的输出概率分布与原目标大模型 $p(x)$ **精确全等**（TVD 理论为 0）。 |
+| **误区 3**：线上高并发推理集群既然有投机解码这么香的免费加速，就应该全天候开着 $\gamma=5$ 拉满吞吐。 | 投机解码的“免费验证”只存在于 **Memory-bound 空闲算力区**！一旦高并发（如 $B=128$）把 Tensor Core 打满，验证 $B(\gamma+1)$ 个 Token 耗时直接线性暴涨，所有被拒草稿都变成纯粹算力浪费，导致总吞吐倒退 30%–45%！必须启用 **Dynamic Speculation $\gamma(B)$**。 |
+| **误区 4**：在 RTX 3090 / A100（Ampere 架构）上加载 FP8 量化模型，就能直接获得 $2\times$ 算力翻倍。 | Ampere（sm_80/86）**硬件没有原生 FP8 Tensor Core**！在老卡强跑 FP8 只能走软件反量化回 FP16（退化为 W8A16），拿不到算力翻倍；原生 FP8 算力翻倍从 **Ada（RTX 4090）/ Hopper（H100）** 起才具备，Ampere 大并发应改用 **SmoothQuant INT8 W8A8**。 |
+| **误区 5**：AWQ 和 SmoothQuant 都是用通道缩放解决离群值，所以它们对权重的缩放思路和目标场景一模一样。 | 两者数学恒等式同源，但**目标与方向重点不同**：SmoothQuant 面向 **W8A8**，核心是把**激活尖峰平滑压下来**转嫁一半给权重；AWQ 面向 **W4A16**（激活本就留 FP16 不量化），核心是刻意把与大激活相乘的 **1% 显著权重放大**以减小其 4-bit 相对舍入误差。 |
+
 ## 1. 为什么必须解决它？（第一性原理与真实痛点）
 
 算一笔无法绕开的物理速度上限账：
@@ -156,6 +166,74 @@ $$
 - **架构演进**：独立小模型（双套 KV Cache 运维重）→ **Medusa**（顶层并挂多个并行头，缺乏草稿间依赖接受率一般）→ **EAGLE / EAGLE-2 / EAGLE-3**（复用 Target 倒数第二层隐状态特征 + 单层超轻自回归草稿头 + 动态草稿树验证，实测单步平均接受 $3.5 \sim 5.5$ Token，加速 $2.5\times \sim 4\times$）→ **Prompt Lookup / N-gram**（代码编辑、RAG 摘要场景直接零算力从上下文拷贝片段做草稿！）。
 - **大 Batch 失效边界**：当服务器在线并发 Batch $B$ 已经把算力打满（$B \approx T^*$）时，投机解码让 Target 单步并行计算量暴增至 $B(\gamma + 1)$，验证时间不再“免费”而是随 $\gamma + 1$ 线性暴涨，所有被拒绝的草稿都变成纯粹的算力浪费——**高并发 Compute-bound 时开启投机解码反而会大幅拉低整体吞吐！**
 
+### 2.5 端到端手算案例（Worked Numerical Walkthrough）
+
+用两笔精确手算把 **W4A16 vs FP8 随 Batch 翻转拐点** 与 **修改版拒绝采样无损数值验证** 一次吃透：
+
+#### 案例 A：单卡 H100 SXM（$3.35\text{ TB/s}$，BF16 $989\text{ TFLOPS}$，FP8 $1979\text{ TFLOPS}$）跑 70B 线性层的 Batch 拐点核算
+设 BF16 权重 `140 GB`、FP8 权重 `70 GB`、AWQ W4A16（Group-128 = 4.125 bpw）权重 `36.1 GB`（假设 Marlin 反量化算力额外开销 $\delta_{\text{deq}} \approx 15\%$）：
+- **`B = 1`（纯 Memory-bound 个人/低延迟交互）**：
+  - BF16：$140 / 3350 = \mathbf{41.8\text{ ms}}$；
+  - FP8：$70 / 3350 = \mathbf{20.9\text{ ms}}$（$2.00\times$）；
+  - W4A16 (AWQ+Marlin)：$36.1 / 3350 + 1.5\text{ (deq)} \approx \mathbf{12.3\text{ ms}}$（**$3.40\times$ 完胜冠军！**）。
+- **`B = 128`（中等高并发，跨过 W4A16 拐点 $B^*_{\text{W4A16}} \approx 68$！）**：
+  - BF16：仍低于 $T^*_{\text{BF16}}=295$，依然 $41.8\text{ ms}$；
+  - FP8：仍低于 $T^*_{\text{FP8}}=590$，依然 **$20.9\text{ ms}$**（$2.00\times$）；
+  - W4A16：进入 Compute-bound！算力耗时 $= \frac{2 \times 70\text{B} \times 128}{989\text{T}} \times 1.15 = \mathbf{20.8\text{ ms}}$（优势已被 FP8 追平！）。
+- **`B = 256`（高并发 Compute-bound / Prefill 主场）**：
+  - BF16：$41.8\text{ ms}$；
+  - FP8：**$20.9\text{ ms}$**（稳稳保持 **$2.00\times$** 绝对优势！）；
+  - W4A16：$\frac{2 \times 70\text{B} \times 256}{989\text{T}} \times 1.15 = \mathbf{41.7\text{ ms}}$（**相对 BF16 加速比归零，直接慢于 FP8 两倍！**）。
+
+#### 案例 B：三词表修改版拒绝采样逐位验算（亲眼见证精准还原 $p$）
+设目标大模型分布 $p = [0.50,\; 0.30,\; 0.20]$，草稿模型分布 $q = [0.20,\; 0.60,\; 0.20]$：
+1. 各词直接接受概率：Token 0 为 $\min(1, 0.5/0.2) = 1.0$、Token 1 为 $\min(1, 0.3/0.6) = 0.5$、Token 2 为 $\min(1, 0.2/0.2) = 1.0$；
+2. 总直接接受概率 $\alpha = \sum \min(p, q) = 0.20 + 0.30 + 0.20 = \mathbf{0.70}$，总拒绝概率 $\beta = 1 - 0.70 = \mathbf{0.30}$；
+3. 残差分布：$p - q = [+0.30,\; -0.30,\; 0.00] \Rightarrow \max(0, p-q) = [0.30, 0, 0] \Rightarrow p' = [\mathbf{1.00},\; 0.00,\; 0.00]$；
+4. 验算最终输出全概率：
+   - $P(\text{out}=0) = q(0)\cdot 1.0 + \beta \cdot p'(0) = 0.20 + 0.30 \times 1.0 = \mathbf{0.50 = p(0)}$；
+   - $P(\text{out}=1) = q(1)\cdot 0.5 + \beta \cdot p'(1) = 0.60 \times 0.5 + 0 = \mathbf{0.30 = p(1)}$；
+   - $P(\text{out}=2) = q(2)\cdot 1.0 + \beta \cdot p'(2) = 0.20 + 0 = \mathbf{0.20 = p(2)}$。
+   小数点后无穷位精确相等！而在高并发 Compute-bound 时，若 $\gamma=5, \alpha=0.80$（每轮平均产出 $3.69$ Token），验证 $6$ 个位置耗时直接涨 $6\times$，净吞吐变为 $3.69 / 6 = \mathbf{0.615\times}$（倒退 **38.5%**！）。
+
+### 2.6 量化与投机解码联合选型决策树及权衡矩阵
+
+```mermaid
+flowchart TD
+    START["推理加速方案选型: 目标硬件与并发画像"] --> Q1{"部署并发属于 低并发交互 (B <= 32) 还是 高并发吞吐 (B >= 64 / 重 Prefill)?"}
+    Q1 -->|"低并发低延迟 (B <= 32, Memory-bound)"| Q2{"能否承受极微小 4-bit 精度损失 (PPL +0.05)?"}
+    Q2 -->|"可以"| W4["W4A16 AWQ + Marlin 内核 (提速 2.5x-3.5x)<br/>叠加 EAGLE-3 / N-gram 投机 (警惕 B* 左移提前触顶!)"]
+    Q2 -->|"高精度敏感"| FP8_S["Hopper/Ada 用 FP8 W8A8 + EAGLE-3 (联合提速 4x-6x)<br/>严格分布无损 + 显存减半"]
+    Q1 -->|"高并发吞吐 (B >= 64, Compute-bound)"| Q3{"目标 GPU 是否原生支持 FP8/FP4 Tensor Core (Ada/Hopper/Blackwell)?"}
+    Q3 -->|"是 (H100 / 4090 / B200)"| FP8_H["首选原生 FP8 W8A8 + FP8 KV Cache (全区 1.6x-2x)<br/>投机解码必须配 Dynamic gamma(B) 高峰自动关闭!"]
+    Q3 -->|"否 (Ampere A100 / 3090)"| SQ["选用 SmoothQuant INT8 W8A8 解锁 2x INT8 TC<br/>切忌盲用 W4A16 跑大 Batch!"]
+```
+
+| 加速技术 | 生效区间 | 精度影响 | 显存影响 | 生产最大陷阱 |
+| :--- | :--- | :--- | :--- | :--- |
+| **AWQ / GPTQ + Marlin (W4A16)** | 小 Batch ($B \le 32$) | 极微小退化 | 权重减至 **$1/4$** | 大 Batch/Prefill 收益归零反慢；未命中 Marlin 内核 |
+| **SmoothQuant (INT8 W8A8)** | 全 Batch + Prefill | 轻微退化 | 权重减至 **$1/2$** | 需校准数据；需匹配 Ampere/Hopper INT8 TC |
+| **原生 FP8 (E4M3 W8A8)** | 全 Batch + Prefill | 几乎无损 | 权重/KV 均减半 | Ampere 老卡无硬件支持退回软件模拟 |
+| **EAGLE-3 投机解码** | 低~中并发 ($B \le 32$) | **100% 数学无损** | 仅增 ~2% 轻草稿头 | 高并发 Compute-bound 不自动关停会倒扣 35% 吞吐 |
+| **Prompt Lookup / N-gram** | 代码编辑 / RAG 摘要 | **100% 数学无损** | **0 额外显存** | 创意写作等低重叠场景接受率极低 |
+
+### 2.7 生产级排障实录（Production War Stories & Debugging Playbook）
+
+#### 事故一：上线 70B AWQ-INT4 后并发吞吐不仅没变快，反而比原版 BF16 慢了 2.4 倍！
+- **现场症状**：团队为了省卡把 70B BF16 量化为 AWQ-INT4 塞进 2×A100，在 `C=48` 压测时发现单步延迟暴涨、吞吐竟只有同配置 FP8/BF16 的 42%。
+- **排查根因**：查启动日志抓出双重叠加坑：① 打包权重 `group_size` 或量化配置格式不匹配，导致 vLLM 静默回退到了早期非优化的朴素 **`awq` CUDA Kernel** 而非 **`awq_marlin`**（解包开销大 3×！）；② `C=48` 在 2×A100 上已逼近 W4A16 反量化拐点，吃进了反量化负开销。
+- **根治方案**：① 检查 vLLM 启动日志强确认 `Using MarlinLinearKernel`；② 面向高并发业务切回 **FP8 W8A8（Hopper）或 SmoothQuant INT8（Ampere）**，仅把 AWQ-Marlin 用于极低并发/单卡显存受限场景。
+
+#### 事故二：自研投机解码跑代码补全前 20 个字飞快，第 21 个字突然开始吐乱码循环！
+- **现场症状**：按论文公式手写完双模型（0.5B Draft + 3B Target）投机解码，蒙特卡洛单步拒绝采样 TVD 为 `0.0008` 完美无损；但真跑长文本生成时，只要经历第 1 次草稿被拒，后面很快输出完全胡言乱语的乱码。
+- **排查根因**：经典的 **`past_key_values` 回滚长度 Off-by-One 越界 Bug**！当本轮输入 $\gamma=5$ 个草稿并在第 $k=2$ 个草稿处被拒时，Target 前向已经把全部 5 个草稿的 KV 全写进了缓存（长度 `prev + 5`）；但此时有效历史长度实际是 `prev + k`（加上当场重采样的新修正 Token 后下一轮输入位置为 `prev + k + 1`）。代码误把 `cache.crop()` 裁成了 `prev + k + 1`，把被拒绝的第 $k$ 个脏草稿 KV 留在了缓存里，导致后续所有位置的 RoPE 与上下文全部错位！
+- **根治方案**：在投机循环每轮末尾写死**黄金自检断言**：`assert target_kv.get_seq_length() == len(generated_ids) - 1`，并与纯 Target 贪心输出逐 Token 比对 100% 字节一致。
+
+#### 事故三：全天候开启 EAGLE / Draft $\gamma=5$ 投机解码，晚高峰集群总吞吐雪崩 34%！
+- **现场症状**：白天低谷（并发 `B=4–12`）开启投机解码后单流速度从 65 tok/s 狂飙到 185 tok/s，用户赞不绝口；到了晚高峰并发飙升到 `B=80–120`，告警群疯狂报 TTFT 超时、集群总产出比没开投机前暴跌 34%。
+- **排查根因**：`B=96` 时单卡已进入 Compute-bound，开启 $\gamma=5$ 使 Target 每步硬扛 $96 \times 6 = 576$ Token 验证计算，近 38% 算力白白喂给了被拒绝丢弃的草稿，直接挤垮在线产能！
+- **根治方案**：开启推理引擎的 **Dynamic Speculation（自适应 $\gamma(B)$ 门控）**——实测标定单卡拐点：`B <= 16` 跑满 $\gamma=5$、`16 < B <= 32` 缩减至 $\gamma=2$、`B > 32` 自动置 $\gamma=0$ 零开销无缝切回原生 Decode，实现低谷极致丝滑、高峰满载稳产！
+
 ## 3. 工程实战与最小可运行代码
 
 ### 代码一：手写投机解码修改版拒绝采样 + 20 万次蒙特卡洛严格无损验证
@@ -262,6 +340,25 @@ if __name__ == "__main__":
         print(f"{B:8d} | {t_bf16:10.4f} | {tflops:12.2f} | {regime:>24s}")
 ```
 
+**预期定量输出对照表（`spec_decode_proof_sim.py` 与 `quant_inflection_microbench.py` 单卡基准）**：
+
+| 实验 / 区间 | 关键参数 | 预期定量输出 | 工程判据解读 |
+| :--- | :--- | :---: | :--- |
+| **修改版拒绝采样无损校验** | 300,000 次蒙特卡洛采样 | `TVD < 0.003`；实测接受率 `== sum(min(p,q))` | 实证分布与原模型 $p(x)$ 严格全等，误差仅属 $O(1/\sqrt{N})$ 采样方差 |
+| **投机理论加速比 (`c=0.05`)** | $\alpha=0.80, \gamma=5$ / $\alpha=0.90, \gamma=6$ | **`2.95x`** / **`4.01x`** | 代码补全等高确定性任务接受率高，加速极显著 |
+| **`Batch B = 1..16` (4090 / H100)** | BF16 vs AWQ-Marlin vs FP8 | AWQ **`2.2x–3.2x`**, FP8 `1.6x–1.9x` | Memory-bound 黄金区，读权重字节直接决定延迟 |
+| **`Batch B = 128..512` (Compute)** | BF16 vs AWQ-Marlin vs FP8 | AWQ **`0.85x–1.0x`**, FP8 **`1.5x–1.9x`** | 跨过 $B^*_{\text{W4A16}}$ 后反量化成负资产，FP8 凭 $2\times$ 算力称王 |
+
+**量化与投机解码上线前 8 项工程检查清单**：
+1. 选型前先画硬件支持矩阵：确认 GPU 架构（Ampere 选 INT8/AWQ-Marlin；Ada/Hopper 优先原生 FP8；Blackwell 上 NVFP4）严防老卡软模拟 FP8；
+2. 用业务真实并发分布标定 `Batch Size` 落点：低并发选 W4A16-Marlin，高并发与重 Prefill 坚决选 FP8/INT8 W8A8；
+3. 量化模型上线必跑留出任务回归（代码通过率、JSON 工具调用、数学推理），绝不只盯 WikiText 困惑度（PPL）单一指标；
+4. 部署 AWQ 时检查引擎日志确认命中 `awq_marlin`（而非慢 3× 的朴素 `awq`），部署 SmoothQuant 确认平滑系数已静态融进前驱 Norm 零运行期开销；
+5. 投机解码上线前必须对 `past_key_values` 回滚逻辑跑 100 轮贪心逐 Token 一致性断言（`spec_tokens == vanilla_tokens`），零容忍 Off-by-One 脏 KV；
+6. 校验 Draft 模型与 Target 模型的 Tokenizer 词表 ID 与特殊控制符（BOS/EOS/Chat Template）100% 逐位一致；
+7. 生产环境开启投机解码必须配置 **Dynamic Speculation $\gamma(B)$**，在并发跨过 Compute-bound 阈值时自动收缩并归零 $\gamma$；
+8. W4A16 与投机解码叠加部署时，牢记有效拐点会提前 $4(\gamma+1)$ 倍（并发 $B=10$ 即可能撞算力墙），务必实测全并发扫频曲线。
+
 ## 4. 融通精讲：开源书 × 公开课 × 标杆源码 × 论文合流
 
 ### 4.1 多源知识融通（统一视角与关键洞察）
@@ -279,8 +376,8 @@ if __name__ == "__main__":
      $$
 
    - **定量解读（MIT 6.5940 核心结论）**：在 H100 上 $B^*_{\text{W4A16}} \approx 60\text{–}74$（RTX 4090 上约 $40\text{–}60$）。当在线并发 $B \ll B^*$ 时，W4A16 享受近 **$2.5\times \sim 3.5\times$ 带宽红利**；一旦 $B$ 跨过 $B^*$ 进入 Compute-bound 平台，W4A16 撞上 FP16 算力顶棚却还要多付反量化指令，被 BF16 追平甚至反超！
-2. **W8A8 / 原生 FP8 量化（SmoothQuant / Hopper FP8）—— 内存带宽减半 + 算力顶棚翻倍 $2\times$**：
-   - 同时砍掉 50% 权重字节 **并解锁 $2\times$ 峰值的 INT8 / FP8 Tensor Core**，Roofline 拐点位置几乎不变，却让整条斜坡和水平顶棚全线抬升近 $2\times$——因此无论小 Batch Decode、高并发 Decode 还是长文本 Prefill 都能稳定提速 **$1.5\times \sim 1.9\times$**！
+2. **W8A8 / 原生 FP8 的权重流量与计算吞吐**
+   - 相对 16 位格式，每个 8 位权重的原始存储从 2 字节降为 1 字节，实际传输还包括缩放参数和其他张量。硬件额定显存带宽不变。支持相应指令的设备可能提高计算吞吐。分别测小批解码、大批解码和预填充的延迟、吞吐及任务质量，再报告加速。
 3. **投机解码（Draft / EAGLE-3）—— 横向向右推送算术强度**：
    - 在线并发为 $B$ 时，通过一次权重读取并行验证 $B(\gamma+1)$ 个位置（或树验证的 $B \cdot N_{\text{tree}}$ 个节点），直接把工作点沿横轴右推 $(\gamma+1)\times$ 去吃掉原本闲置的 Tensor Core 算力！
    - **两者叠加与共有的大 Batch 失效边界**：W4A16 与投机解码叠加时须特别警惕——因为 W4A16 已把拐点左移到 $B^*_{\text{W4A16}} \approx 50$，若再叠加 $\gamma=5$（有效验证 Token 扩至 $6B$），哪怕 $B=10$ 就可能一脚踩进 Compute-bound！因此在高并发生产集群中，黄金搭配是 **FP8 W8A8 + 自适应动态投机长度 $\gamma(B)$**（且投机验证阶段天然可与下游 [constrained-decoding](/notes/05-capstone-and-internship/constrained-decoding/) 的文法掩码预校验结合）。
@@ -387,17 +484,27 @@ if __name__ == "__main__":
 
 
 ## 5. 知识掌握清单
-- [ ] 能准确写出对称/非对称量化公式，说明 Group-wise 128 量化每参数仅增加 $0.125\text{ bit}$ 的开销来源
-- [ ] 能讲清大模型激活离群值（Outliers）导致朴素 INT8 崩塌的原因，以及 SmoothQuant 与 AWQ 各自的数学破解之道
-- [ ] 能定量画清 W4A16（AWQ + Marlin）与 W8A8（FP8 / SmoothQuant）随 Batch Size 变化的加速比拐点曲线
-- [ ] 理解 FP8 KV Cache 量化如何同时提升 Decode 注意力带宽效率与长上下文并发容量
-- [ ] 能不看资料现场推导出投机解码修改版拒绝采样（含残差分布 $p'(x)$）与原模型 $p(x)$ 严格等价的数学证明
-- [ ] 能运用期望生成 Token 数公式 $\frac{1-\alpha^{\gamma+1}}{1-\alpha}$ 评估不同接受率 $\alpha$ 与草稿开销 $c$ 下的最优步长 $\gamma$
-- [ ] 对比独立 Draft Model、Medusa、EAGLE 与 Prompt Lookup 的优缺点及适用业务场景
-- [ ] 能用 Roofline 解释为何大并发 Compute-bound 时开启投机解码反而会降低系统总吞吐
+- [ ] `[L1]` 能准确写出对称/非对称量化公式，说明 Group-wise 128 量化每参数仅增加 $0.125\text{ bit}$ 的开销来源
+- [ ] `[L1]` 能讲清大模型激活离群值（Outliers）导致朴素 INT8 崩塌的原因，以及 SmoothQuant 与 AWQ 各自的数学破解之道
+- [ ] `[L1]` 能用第一性原理区分 Weight-only（W4A16 仅省带宽）与 Weight+Act（FP8/INT8 同步激活 $2\times$ Tensor Core）的本质差异
+- [ ] `[L2]` 能定量画清 W4A16（AWQ + Marlin）与 W8A8（FP8 / SmoothQuant）随 Batch Size 变化的加速比拐点曲线 $B^*_{\text{W4A16}} \approx \frac{1}{4} T^*_{\text{BF16}}$
+- [ ] `[L2]` 理解 FP8 KV Cache 量化如何同时提升 Decode 注意力带宽效率与长上下文并发容量
+- [ ] `[L2]` 能不看资料现场推导出投机解码修改版拒绝采样（含残差分布 $p'(x)$）与原模型 $p(x)$ 严格等价的数学证明
+- [ ] `[L2]` 能运用期望生成 Token 数公式 $\frac{1-\alpha^{\gamma+1}}{1-\alpha}$ 评估不同接受率 $\alpha$ 与草稿开销 $c$ 下的最优步长 $\gamma$
+- [ ] `[L2]` 能用 Roofline 解释为何大并发 Compute-bound 时开启投机解码反而会降低系统总吞吐，并掌握 Dynamic $\gamma(B)$ 控制策略
+- [ ] `[L3]` 理解 Marlin 内核为何靠离线权重重排（对齐 `mma.sync` 碎片）与 PTX `lop3` 寄存器反量化比朴素 AWQ 快 $2\times\text{–}3\times$
+- [ ] `[L3]` 深入对比 Draft Model、Medusa、EAGLE-1/2、EAGLE-3（多层特征融合 + Training-Time Test）与 Prompt Lookup 的演进与业务适配
 
 ## 6. 单卡适配动手 Lab
 > **TDD Kata 快速入口**：先在 `./labs/exercise.py` 实现 Per-Group INT4 量化、AWQ 通道缩放与无损投机解码拒绝采样，再运行 `python scripts/run-labs.py --node quant-spec-decode`（`--mode bugs` 复现拒绝采样有偏 Bug 与离群通道崩塌）。
+
+### Kata 输入/输出验证契约
+
+| 核心验收模块 | 输入契约 | 必须通过的关键不变量 |
+| :--- | :--- | :--- |
+| **Per-Group INT4 量化编解码** | 浮点权重矩阵 + `group_size=128` | 对称压缩至 `[-7, 7]`，准确核算有效位宽 `4.125 bpw`，重构误差远低于 Per-Tensor |
+| **AWQ 激活感知通道缩放** | 权重 $W$ + 含 1% 强离群通道的激活 $X$ | 放大显著权重 $s_j \propto s_{X,j}^\alpha$ 并对 $X$ 做等价逆缩放，输出矩阵乘误差显著低于朴素 RTN |
+| **修改版拒绝采样器** | 任意目标分布 $p$ 与草稿分布 $q$ | 满足接受率 $\min(1, p/q)$ + 残差分布 $\text{norm}(\max(0, p-q))$，大样本蒙特卡洛 TVD $< 0.005$ |
 
 ### Lab 1：单卡 vLLM 量化收益拐点实测（`./labs/lab1_quant_batch_inflection.py`）
 1. **实验步骤**：在单卡上用 vLLM 分别加载同一基座模型（如 `Qwen2.5-7B-Instruct`）的 ① **BF16**；② **AWQ (W4A16, 自动走 Marlin 内核)**；③ **FP8 (W8A8，若为 RTX 40 系列 Ada 或 Hopper)**，在固定输入 512 / 输出 128 下测试 `batch = 1 / 4 / 16 / 32 / 64 / 128` 对应的 Decode 吞吐（tok/s）与 Prefill TTFT，画出 `Batch Size vs 相对 BF16 加速比` 曲线。
@@ -411,9 +518,15 @@ if __name__ == "__main__":
 2. **预期量化验证**：代码补全任务结构性强，平均接受率 $\alpha$ 通常高达 **$0.75 \sim 0.88$**（每步产出 $3 \sim 4$ Token），端到端加速 **$1.6\times \sim 2.4\times$**；开放故事续写熵更高，$\alpha$ 降至 $0.5 \sim 0.65$，加速比显著收窄。
 3. **常见踩坑点**：① **KV Cache 长度差 1 位（Off-by-one Bug）**：一旦第 $k$ 个草稿被拒，Target 本轮其实已经把 $\gamma$ 个草稿全写进了 KV Cache，必须调用 `cache.crop(valid_len)` 精确裁掉被拒及之后的脏 KV，否则后续输出会瞬间乱码；② 确保 Draft 和 Target 共享**完全一致的 Tokenizer 词表**（同家族如 Qwen2.5-0.5B 与 3B/7B 词表尺寸需校验对齐）。
 
+### 进阶挑战（Stretch Challenges）
+
+- **`[S1]` 复现 SmoothQuant 激活尖峰平滑迁移**：加载本地 1.5B–3B 模型，通过 `forward_hook` 采集 32 条文本的 `q_proj` 输入逐通道最大值，对比执行 $s_j = \max(|X_j|)^{0.5}/\max(|W_j|)^{0.5}$ 平滑前后的激活极值比与 INT8 模拟量化输出余弦相似度。
+- **`[S2]` 实现 Tree Attention Mask 并行树形验证**：扩展第 3 节投机验证代码，输入一棵包含 8 个节点的草稿树（多分支候选），构造对应的 8×8 祖先可见 Tree Attention Mask 与精确 `position_ids`，在 1 次前向内并行验证整棵草稿树并抽出最长接受路径。
+- **`[S3]` 实现 Dynamic Speculation $\gamma(B)$ 吞吐保护模拟器**：结合 Roofline 模型，仿真并发从 `B=1` 升至 `B=128` 过程中静态 $\gamma=5$ vs 动态 $\gamma(B)$（随当前 Batch 自适应降档）的端到端 TPOT 与整卡吞吐曲线。
+
 ## 7. 过关自检题（含折叠参考要点）
 
-1. **为什么同样是量化，W4A16（AWQ + Marlin Kernel）在 `batch = 1` 时能提速 2~3 倍，但在长 Prompt Prefill 或 `batch = 128` 时反而可能和 BF16 持平甚至变慢？**
+1. **`[L1]` 为什么同样是量化，W4A16（AWQ + Marlin Kernel）在 `batch = 1` 时能提速 2~3 倍，但在长 Prompt Prefill 或 `batch = 128` 时反而可能和 BF16 持平甚至变慢？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -422,7 +535,7 @@ if __name__ == "__main__":
 
 </details>
 
-2. **SmoothQuant 与 AWQ 都是为了解决“激活离群值”导致的量化精度崩塌，请精准对比两者的设计目标与数学做法有何不同？**
+2. **`[L1]` SmoothQuant 与 AWQ 都是为了解决“激活离群值”导致的量化精度崩塌，请精准对比两者的设计目标与数学做法有何不同？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -433,7 +546,7 @@ if __name__ == "__main__":
 
 </details>
 
-3. **请现场写出投机解码中：当 Draft 提议的 Token $x$ 被以概率 $1 - p(x)/q(x)$ 拒绝后，应该从什么分布重采样修正 Token？并完成“最终分布严格等于 $p(x)$”的一行核心证明。**
+3. **`[L2]` 请现场写出投机解码中：当 Draft 提议的 Token $x$ 被以概率 $1 - p(x)/q(x)$ 拒绝后，应该从什么分布重采样修正 Token？并完成“最终分布严格等于 $p(x)$”的一行核心证明。**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -453,12 +566,50 @@ if __name__ == "__main__":
 
 </details>
 
-4. **当线上推理集群已经处于高并发 Compute-bound 满载状态时，为什么开启投机解码往往反而会导致整体吞吐下降？生产引擎（如 vLLM）应如何自适应处理？**
+4. **`[L2]` 当线上推理集群已经处于高并发 Compute-bound 满载状态时，为什么开启投机解码往往反而会导致整体吞吐下降？生产引擎（如 vLLM）应如何自适应处理？**
 
 <details><summary>参考思路与定量要点</summary>
 
 - 投机解码的“免费午餐”前提是：**Decode 处于 Memory-bound，GPU 有大量闲置 Tensor Core 算力可以免费顺带验证 $\gamma$ 个草稿 Token**。
 - 在高并发（例如 $B = 256$）下，Tensor Core 已被打满。若开启 $\gamma = 5$ 的投机解码，单步验证 Token 数暴涨至 $B(\gamma+1) = 1536$，验证延迟近乎线性膨胀 $6\times$；而草稿总有拒绝率（哪怕 $\alpha = 0.8$，实际每步仅产出 $3.69$ 个有效 Token），这意味着近 $40\%$ 的宝贵算力花在了**被拒绝并丢弃的无效草稿**上，叠加 Draft 模型自身算力与显存开销，系统总有效吞吐（tokens/s）必然不升反降。
 - **工业解法**：采用 **Dynamic Speculation（动态投机开关/动态 $\gamma$）**——根据当前运行 Batch Size 实时调节草稿长度 $\gamma(B)$，当并发 Batch 超过 Compute-bound 阈值时自动降为 $\gamma = 0$（关闭投机），在低谷期降延迟、高峰期保吞吐！
+
+</details>
+
+5. **`[L2]` Marlin CUDA 内核为什么能把 W4A16 推理速度做到比早期朴素 AWQ CUDA Kernel 快 $2\times\text{–}3\times$？它靠哪两项微架构硬核技巧？**
+
+<details><summary>参考思路与定量要点</summary>
+
+- **离线权重重排（Tensor Core Fragment Repacking）**：加载权重时就把 INT4 数据预先按 NVIDIA `mma.sync.m16n8k16` 寄存器碎片排布打乱重组，运行期 Warp 通过 `cp.async` 异步读入后无需在共享内存重排即可直进对应线程寄存器，彻底消灭 Bank Conflict 与跨线程搬运；
+- **PTX 位级魔法反量化（`lop3` + `sub.f16x2`）**：普通反量化用大量整型移位与慢速 `I2F` 转换指令拖垮 ALU；Marlin 用单条三元逻辑位指令 `lop3` 把 4-bit 整数直接镶嵌进合法 IEEE-754 FP16 尾数位，再做一条半精度减法去掉偏置即可同时解包出 2 个 FP16，把反量化指令藏在 `cp.async` 与 MMA 流水间隙内，实现接近 90%+ HBM 带宽利用率！
+
+</details>
+
+6. **`[L3]` 对比 EAGLE-1/2 与 EAGLE-3（NeurIPS 2025），EAGLE-3 打破了什么制约前两代的扩展瓶颈，为何能将平均接受长度 $\tau$ 推高至 5.0–6.5 Tokens？**
+
+<details><summary>参考思路与定量要点</summary>
+
+- **EAGLE-1/2 的隐蔽瓶颈**：前两代强制单层草稿头用回归损失（L1/SmoothL1）去显式拟合 Target 倒数第二层隐藏特征 $f_{t+1}$；这一过强约束限制了轻量草稿头的容量，导致即便把草稿训练语料扩增数倍，接受长度 $\tau$ 也早早触顶；且训练时用 Teacher Forcing（吃 Target 真特征），推理多步自回归却吃自己产出的噪声特征，存在严重暴露偏差（Exposure Bias）；
+- **EAGLE-3 的两大重构**：① **放弃特征回归约束 + 多层特征融合**：拼接 Target 浅层（语法）、中层（结构）、深层（语义）三层隐藏特征做投影输入，并直接在词表 Token 概率分布上做蒸馏监督；② **Training-Time Test**：训练期直接让草稿头用自己上一步吐出的状态连续展开多步预测，彻底对齐训练与推理分布，从而解锁数据 Scaling 红利实现 $3\times\text{–}6.5\times$ 无损提速。
+
+</details>
+
+7. **`[Staff]` 架构设计三连追问：你要在 1 台 8×H100 SXM（80 GB/卡）上为一家企业级代码 IDE 插件部署 Llama-3-70B 推理服务，同时支持两档客户：① VIP 实时补全（要求极低单流 TPOT $\le 10\text{ ms}$ 即 $\ge 100\text{ tok/s}$，在线并发 $B \in [1, 16]$）；② 标准代码评审批处理（高峰并发 $B \in [64, 160]$，要求最大化每美元吞吐）。请回答三连追问：**
+   - **追问 A（量化格式抉择）**：你会在 8×H100 上选 `BF16`、`AWQ-Marlin (W4A16)` 还是 `FP8 (W8A8 + FP8 KV)`？分别算清两档客户在不同格式下的物理步时，解释为何不能一套 W4A16 跑全场。
+   - **追问 B（投机解码方案选型与并发联动）**：针对代码补全与评审，你会选用独立 8B Draft、EAGLE-3 还是 Prompt Lookup（N-gram）？如何设计动态 $\gamma(B)$ 策略让 VIP 突破 `100 tok/s` 且绝不伤标准批处理吞吐？
+   - **追问 C（与结构化输出及 Prefix Caching 协同）**：代码 IDE 频繁在原有 8K 文件内容上修改局部 30 行并要求返回严格 JSON Diff；如何把 **Prompt Lookup / EAGLE-3 投机验证**、**Prefix Caching** 与 **约束解码（XGrammar/FSM）** 无冲突串联在一起？
+
+<details><summary>Staff 级三连参考架构要点</summary>
+
+- **追问 A（量化抉择与物理步时账本）**：
+  - 将 8×H100 拆为 2 组独立实例或统一部署 **FP8 W8A8 + FP8 KV（首选全场统一主力）** 搭配可选专用低延迟实例：
+    - 若全用 **FP8 W8A8（`TP=4`，2 组 4×H100 副本）**：每卡权重仅 $70 / 4 = 17.5\text{ GB}$，4 卡聚合带宽 $13.4\text{ TB/s}$ $\Rightarrow$ `B=1` 权重读取仅 **$5.2\text{ ms}$**（~160+ tok/s，加上激活/通信实测 ~8–10 ms，轻松守住 VIP 10 ms 红线！）；而在标准批处理 `B=128` 时仍全速吃满 4 卡 **7.9 PFLOPS FP8 Tensor Core**（比 W4A16 快 **2×**！）；
+    - 若强行全用 **AWQ-Marlin W4A16**：虽能把 `B=1` 压到 ~4 ms，但到了标准评审高峰 `B=128` 时直接撞上 FP16 TC 算力顶棚并付反量化开销，整机每美元吞吐暴跌近 50%！
+- **追问 B（混合投机解码 + 自适应门控）**：
+  - **方案选型**：面向代码编辑场景，**EAGLE-3（通用高接受率 $\tau \approx 4\text{–}5$，显存仅增 ~2%，零双 KV 维护痛苦）+ Prompt Lookup 兜底**（针对局部改写类编辑直接从上下文原文件零算力拷贝匹配段作草稿，接受率可达 90%+！）；
+  - **动态 $\gamma(B)$ 策略**：在 VIP 轻载池（`B <= 16`）全速开启 EAGLE-3，将单流等效速率从 ~110 tok/s 拉升至 **280–350 tok/s（TPOT ~3–4 ms）**；在共享/高峰批处理池实时监控当前有效 Token 数，当 `B > 24` 逐步缩减 $\gamma$、`B > 48` 自动切至 $\gamma = 0$，保证高峰 Compute-bound 零算力浪费！
+- **追问 C（三合一协同链路）**：
+  - ① **Prefix Caching**：将未改动的代码仓库上下文置顶锁定，直接跳过 8K 文件 Prefill；
+  - ② **投机 × 约束解码融合**：草稿头（EAGLE-3 / N-gram）每生成一个草稿 Token 前先查轻量 **XGrammar / FSM 合法词表位掩码**，确保提议的草稿树 100% 合法不踩语法雷区，Target 并行验证时直接一次性验证整棵合规草稿树并在固定 JSON 骨架段触发 **Jump-Forward 跳跃**，实现三项加速红利零冲突叠加！
 
 </details>

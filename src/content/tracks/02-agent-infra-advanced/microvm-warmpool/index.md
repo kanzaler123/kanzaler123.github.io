@@ -43,6 +43,14 @@ print(f"冷启动={cold_ms:.1f}ms ({vm_cold}) vs 暖池命中={warm_ms:.2f}ms ({
   2. **暖池与利特尔法则（Warm Pool）**：维持 $K \ge \lceil \lambda \cdot T_{\text{boot}} \rceil + B$ 个已预热沙箱，把 P95 拉起延迟从秒级砸进毫秒级，池空时平滑降级冷启。
   3. **用后即毁（Destroy-on-Release）**：跑过不可信代码的沙箱归还后必须彻底销毁，绝不清洗复用，根除跨租户残留泄漏。
 
+### 0.4 初学者最易踩中的 3 个认知误区（Myth vs Reality）
+
+| 常见误区（Myth） | 生产真相（Reality） | 忽视它的直接后果 |
+| :--- | :--- | :--- |
+| **误区 1**：“Firecracker 只要 125 ms 启动，上它就能直接解决 Agent 沙箱启动慢的问题，不需要暖池或内存快照。” | 125 ms 仅仅是从 VMM 到 Guest `/sbin/init` 的内核引导时间！真正拖垮体验的往往是随后启动 Python 解释器、`import numpy/pandas/torch`、拉起沙箱 Daemon 和挂载依赖的 **2–6 秒应用初始化**。必须叠加 **预热内存快照（UFFD）+ 暖池** 才能压进亚百毫秒。 | 费尽周折迁到 Firecracker 后，用户发一条代码分析指令仍然要干等 4 秒才看到第一行执行输出。 |
+| **误区 2**：“为了省资源、提吞吐，沙箱执行完一个租户的代码后 `rm -rf /workspace/*` 清空工作目录再放回暖池给下一个租户复用就行了。” | 恶意代码可以在 `/tmp`、`/dev/shm`、后台常驻进程、修改过的 Python `site-packages` 甚至内存里的环境变量留下持久化后门；应用层“软清理”永远清不干净！多租户安全铁律是 **暖池只预热干净空实例，一旦执行过不可信代码必须 Destroy-on-Release 彻底销毁**。 | 租户 A 往 `/tmp` 或 `sitecustomize.py` 种下木马，几分钟后窃取同一暖池槽位上租户 B 的 API Key 与私有源码。 |
+| **误区 3**：“从同一份预热内存快照瞬间克隆 100 台 Firecracker MicroVM 既快又省内存，可以直接上线。” | 100 台克隆体在恢复瞬间的 **Guest 内核随机数熵池（PRNG）、MAC/IP 地址、ARP 缓存与系统时钟 100% 完全相同**！如果不配 `VMGenID` 重播熵源并隔离网络命名空间，多个租户可能生成一模一样的 UUID 和临时加密密钥！ | 线上爆发隐蔽极深的 TLS 会话密钥碰撞、重复订单 UUID 冲突以及时钟回跳导致 OAuth/JWT 签名全线失效。 |
+
 ## 1. 为什么必须解决它？（第一性原理与真实痛点）
 
 1. **共享内核逃逸的合规红线**：Linux 内核代码量超 3000 万行，每年都会披露高危内核提权漏洞（如 Dirty Pipe、Netfilter、`io_uring` 越界写）。哪怕容器开了 `--cap-drop=ALL` 和默认 Seccomp，只要不同用户的不可信代码跑在同一个内核上，一次内核 0-day 就可能跨租户窃取内存。
@@ -92,6 +100,126 @@ $$
    - 其中 $B_{\text{burst}}$ 为突发流量缓冲余量。$K$ 过小会导致频繁回退冷启；$K$ 过大则白白占用大量闲置内存。
 2. **VM Snapshot & Restore（内存 + 磁盘快照恢复）**：E2B 与 OpenSandbox 的核心绝活。提前在模板 VM 中装好 `python`、`numpy`、`pytest` 并预热好解释器常驻进程，调用 Firecracker `Pause` 将整机寄存器状态和内存页导出为只读快照文件；新请求到达时通过 Linux **`userfaultfd`（uffd）按需缺页懒加载（Lazy Demand Paging）**，只把实际访问到的内存页以只读共享 + Copy-on-Write 映射到新 MicroVM，几十毫秒就能拉起一个“已装好全套环境”的独立微虚机。
 3. **Copy-on-Write 文件系统（OverlayFS / `dm-thin` / ZFS Clone）**：多个沙箱共享同一份只读 Base 镜像块设备，各自仅分配极小的写时复制差分层（Thin Snapshot），实现 $O(1)$ 时间零拷贝派生工作区磁盘，彻底消除拷贝数 GB 镜像的磁盘 IO。
+
+---
+
+### 2.4 全过程数值推演（Worked Numerical Walkthrough：暖池水位 × UFFD 缺页延迟 × 宿主机高密度内存账本）
+
+下面用一台 **128 vCPU / 512 GiB RAM 裸金属宿主机**承载多租户 Coding Agent 沙箱集群的真实容量规划，把四个关键数字一步步算清：
+
+#### 1. 利特尔法则（Little's Law）精确计算暖池水位 $K$ 与击穿概率
+- **业务负载**：稳态沙箱请求到达率 $\lambda = 12\text{ req/s}$，突发脉冲（如 CI 批评测触发）在 2 秒内拉升至 $\lambda_{\text{burst}} = 30\text{ req/s}$。
+- **场景 A（Docker 容器冷启动 + Python 环境初始化）**：单次冷启 $T_{\text{boot}} = 1.8\text{ s}$。
+  - 稳态最小水位：$K_{\text{steady}} = \lceil 12 \times 1.8 \rceil = \mathbf{22}$；
+  - 扛住 2 秒突发脉冲的额外缓冲：$B_{\text{burst}} = \lceil (30 - 12) \times 1.8 \rceil = \mathbf{33}$；
+  - 总需预热水位：$K_A = 22 + 33 = \mathbf{55}$ 个空容器，同时后台补池并发度必须满足 $C_{\text{boot}} / T_{\text{boot}} \ge \lambda \implies C_{\text{boot}} \ge \lceil 12 \times 1.8 \rceil = 22$，否则持续流量会缓慢掏空暖池！
+- **场景 B（Firecracker + UFFD 快照恢复）**：单次恢复 $T_{\text{restore}} = 0.065\text{ s}$（65 ms）。
+  - 稳态最小水位：$K_{\text{steady}} = \lceil 12 \times 0.065 \rceil = \mathbf{1}$；
+  - 扛住 2 秒 `30 req/s` 突发脉冲：$K_B = \lceil 30 \times 0.065 \rceil + 4\text{ (安全余量)} = \mathbf{6}$ 个预热槽位即可实现 **99.5%+ 暖池命中率**，所需常驻空槽位直接缩水 **`9.2×`**！
+
+#### 2. `userfaultfd`（UFFD）懒加载 vs 全量内存读取的延迟账本
+- 假设模板 MicroVM 分配了 **512 MiB Guest RAM**（已预热好 Python 3.12 + `numpy/pandas/pytest` + `envd` 守护进程），共 $512 \times 1024 / 4 = 131,072$ 个 4 KiB 内存页：
+  - **朴素全量 `read()` 恢复**：即使 NVMe 顺序读达 `2.5 GiB/s`，光把 512 MiB 搬进独占物理内存就需 **`205 ms`**，且每台 VM 吃死 `512 MiB` 物理 RAM，512 GiB 宿主机最多放 `< 900` 台；
+  - **UFFD 懒加载 + 共享只读页 CoW**：恢复时仅加载 VMM 状态与热点工作集（约 **3,200 个 4 KiB 页 = 12.5 MiB**，仅占总内存 **2.4%**），按每缺页处理延迟 ~`6 µs`（内存页缓存命中）计算：
+
+    $$
+    T_{\text{uffd}} \approx 8\text{ ms (VMM 寄存器恢复)} + 3200 \times 6\,\mu\text{s} \approx \mathbf{27.2\text{ ms}}
+    $$
+
+    真正写入产生 CoW 私有页的脏内存平均仅 **`28 MiB`** + **`5 MiB` Rust VMM** = **每沙箱仅耗 `33 MiB` 实际物理 RAM**！
+
+#### 3. 单台 512 GiB 宿主机安全混部密度对比
+
+| 隔离与恢复方案 | 单活跃沙箱实际物理 RAM | 预留 64 GiB 给宿主机后最大并发密度 | P95 沙箱就绪延迟 |
+| :--- | :---: | :---: | :---: |
+| 传统 QEMU/KVM 全量冷启 | ~580 MiB | ~770 台 | `6,500 ms` |
+| Docker `runc` + 55 槽暖池 | ~110 MiB（共享页缓存差） | ~4,000 台（但**共享内核不合规**） | `12 ms`（池满冷启 `1,800 ms`） |
+| **Firecracker + UFFD 快照 + 6 槽暖池** | **~33 MiB（共享只读基础页 + 28M CoW + 5M VMM）** | **~13,500 轻量沙箱（或 2,000+ 重型 Coding 沙箱）** | **`< 8 ms`（击穿降级 UFFD `~45 ms`）** |
+
+---
+
+### 2.5 生产架构选型决策树与定量权衡
+
+```mermaid
+flowchart TD
+    Start["选择 Agent 代码执行沙箱底层运行时"] --> Q1{"代码来源是否完全可信（纯单租户内网可信脚本）？"}
+    Q1 -->|"是"| S1["方案 A：加固 Docker (runc) + Warm Pool（只读根 + cgroups v2 + Seccomp + 无网/白名单）"]
+    Q1 -->|"否（公网多租户 / 不可信 LLM 生成代码 / 防内核逃逸）"| Q2{"任务是否需要直通物理 GPU（CUDA/PyTorch 算子执行）？"}
+    Q2 -->|"是"| S_GPU["方案 D：Kata Containers (QEMU / Cloud Hypervisor + VFIO/MIG GPU 直通) 或 独占短命 GPU 节点池"]
+    Q2 -->|"否（CPU 代码 / Shell / Browser / pytest）"| Q3{"宿主机是否提供硬件 KVM (/dev/kvm 裸金属或嵌套虚拟化)？"}
+    Q3 -->|"否（普通公有云虚机无 /dev/kvm）"| S2["方案 B：gVisor (runsc) + Warm Pool（注意避免重编译小文件 IO 密集负载）"]
+    Q3 -->|"是（裸金属 / 嵌套 KVM）"| Q4{"是否包含大量重型依赖启动或长空闲休眠诉求？"}
+    Q4 -->|"轻依赖短任务"| S3["方案 C1：Firecracker MicroVM + Jailer + Warm Pool (~125ms 冷启 / <10ms 池命中)"]
+    Q4 -->|"重依赖 (numpy/node/repo) 或 长空闲审批"| S4["方案 C2（云端标杆 E2B/OpenSandbox）：Firecracker + UFFD 内存快照 + CoW 磁盘 + Pause/Resume + Warm Pool"]
+```
+
+---
+
+### 2.6 真实生产事故现场与排障诊断手册（War Stories & Debugging Playbook）
+
+#### 事故 1：从同一 Firecracker 内存快照克隆 80 台沙箱未配 `VMGenID`，引发多租户 UUID 与临时令牌碰撞
+
+- **① 事故现象与真实日志**：
+  某云端 Agent 沙箱平台刚上线快照秒级恢复，压测并发创建 80 个沙箱并各自生成一次性临时签名 Token 与本地 SQLite 任务 ID，10 分钟后观测系统报出大量主键冲突与鉴权串单：
+  ```text
+  [SNAPSHOT CLONE] 80 microVMs restored from snap_py312_v4.mem in 42ms avg
+  [AUDIT ALERT] sandbox-14 and sandbox-59 generated IDENTICAL uuid4: '9f8e7d6c-4b3a-4120-9a1b-2c3d4e5f6071'
+  [TLS ERROR] Guest clock frozen at 2026-11-28T03:00:00Z (6 days behind!) -> X.509 cert 'not yet valid' / JWT expired!
+  ```
+- **② 底层根因链**：
+  1. 80 台沙箱全部通过 `mmap` 映射同一份快照的内存页，导致 Linux Guest 内核中 `crng`（密码学随机数生成器）状态、Python 进程启动时的 `HASHSEED` 以及时钟偏移在恢复瞬间完全一模一样；
+  2. 恢复流程未挂载 Firecracker `VMGenID` 虚拟设备，也未在 Guest 恢复钩子中触发 `clock_settime` 同步宿主机时钟，导致所有克隆体既吐出相同随机数又卡在 6 天前的过期时间。
+- **③ 一线诊断脚本（在克隆出的 20 台沙箱内并发验证熵唯一性与时钟偏差）**：
+  ```bash
+  # 在 20 台同快照恢复的沙箱里并行执行，检查随机数碰撞与时钟偏移
+  python3 -c "import os, time, uuid; print(uuid.uuid4(), os.urandom(8).hex(), round(time.time(), 2))"
+  ```
+- **④ 生产修复与防回归 CI 门禁**：
+  1. 在 Firecracker 配置中强制启用 `vmgenid` 设备（Linux 5.18+ 内核收到 ACPI 通知会自动重播 `crng` 熵池），并在 `envd` 恢复回调中立刻写入宿主机传入的 32 字节真随机种子到 `/dev/urandom` 并同步当前 UTC 时间；
+  2. 为每台恢复的 MicroVM 绑定独立的 Network Namespace + 唯一 TAP + 宿主机 NAT 映射（杜绝相同 MAC/IP 冲突）；
+  3. **CI 门禁**：同快照并发拉起 10 台沙箱，硬断言 `len(set(uuids)) == 10`、`len(set(urandom_hex)) == 10` 且 `abs(guest_time - host_time) < 1.0s`。
+
+#### 事故 2：暖池补池无并发信号量限流 + 无上限重入，突发流量引发宿主机 `Fork/Boot Storm` 雪崩
+
+- **① 事故现象与真实日志**：
+  一次批量 50 题并发评测打空了 `target_size=8` 的暖池。运维监控发现宿主机 Load Average 瞬间飙到 `96.0`，连已经成功拿到沙箱的请求也被拖慢 10 倍，容器创建延迟从 `400 ms` 恶化到 `14,000 ms` 触发全线超时：
+  ```text
+  [WARMPOOL] pool_empty! spawning 42 concurrent cold boots + 8 replenisher boots = 50 simultaneous docker/VM starts!
+  [HOST METRICS] iowait=78.4%, overlayfs_lock_wait=9200ms, load_avg=96.4 -> 38/50 requests TIMED OUT!
+  ```
+- **② 底层根因链**：
+  1. 池空降级路径未与后台 `_replenish_loop` 共享同一个 `boot_sem = asyncio.Semaphore(max_boot_concurrency)`，50 个并发请求全部冲破网关同时触发 50 次 `docker run / firecracker` 启动；
+  2. OverlayFS 挂载、镜像解压与 `vCPU` 创建瞬间打满宿主机磁盘 IOPS 与内核锁，进入经典的 **Thrashing 颠簸死亡螺旋**——越慢越超时，越超时上层越重试，彻底拖垮宿主机！
+- **③ 一线诊断命令**：
+  ```bash
+  # 监控宿主机实时磁盘 I/O 等待与上下文切换
+  vmstat 1 10
+  iostat -xz 1 5
+  ```
+- **④ 生产修复与防回归 CI 门禁**：
+  1. 暖池后台补池与池空冷启降级**强制共用同一个全局 `self._boot_sem`**（如单机限制 `max_boot_concurrency = 4–8`）；
+  2. 队列堆积超过 SLA 预算时快速返回 `429 Retry-After` 背压，宁可温和限流也不让宿主机陷入颠簸；
+  3. **CI 压测门禁**：以 `2× target_size` 突发并发冲击 `WarmPoolManager`，断言任意时刻在飞 `boot()` 并发数严格 `<= max_boot_concurrency` 且 `0` 个异常崩溃。
+
+#### 事故 3：未做工作负载剖析就一刀切迁入 gVisor (`runsc`)，Coding Agent 跑 `pytest` + `git status` 变慢 4.8×
+
+- **① 事故现象与真实日志**：
+  安全团队要求把内部 Coding Agent 从 `runc` 全面切到 gVisor `runsc`（因为宿主机是无 `/dev/kvm` 的普通云虚机）。切换后单测套运行时间从 `3.2 s` 暴涨到 `15.4 s`，整个多轮 Coding 任务总时长翻了近 3 倍：
+  ```text
+  [BENCHMARK] pytest tests/ (1,420 small .py files, 48,000 stat/open/read syscalls)
+    runc (Docker)   : 3.21 s  (user 2.1s, sys 0.8s)
+    runsc (gVisor)  : 15.42 s (user 2.4s, sys 12.6s -> 4.8x SLOWER on file metadata syscalls!)
+  ```
+- **② 底层根因链**：
+  gVisor 的文件操作需要经历 `App -> Sentry (Go 用户态内核) -> 9P/LISAFS Socket -> Gofer 进程 -> Host Kernel` 四跳上下文切换。对于纯 CPU 计算影响微乎其微，但 `git status`、`pip/npm install`、`pytest` 扫描数千个小文件会触发数万次 `stat/openat/getdents64`，把 Syscall 拦截开销无限放大。
+- **③ 一线诊断命令**：
+  ```bash
+  # 统计任务高频 Syscall 分布（若 stat/openat/read 占比极高则 gVisor 开销显著）
+  strace -c -f pytest -q 2>&1 | head -n 20
+  ```
+- **④ 生产修复与防回归 CI 门禁**：
+  1. 若必须留在 gVisor（无 KVM）：开启 gVisor `directfs` + `tmpfs` 内存盘挂载工作区（把高频临时编译/缓存文件留在 Sentry 内存内，绕开 Gofer 跨进程跳转，实测可追回 50%–70% 速度！）；
+  2. 对重型代码编译/仓库测试类多租户负载，架构层优先采购支持 `/dev/kvm` 的裸金属或嵌套虚拟化节点运行 **Firecracker MicroVM**（Syscall 与文件 I/O 仅 ~1.05× 原生开销）。
 
 ## 3. 工程实战与最小可运行代码
 
@@ -261,6 +389,23 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
+#### 预期定量压测基线表（Expected Quantitative Benchmark Output）
+
+| 压测模式（`n=30, conc=5`） | P50 Acquire 延迟 | P95 Acquire 延迟 | P99 Acquire 延迟 | 暖池命中率 / 降级冷启 | 安全不变量校验 |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Cold Boot 基线（无暖池）** | ~`495 ms` | ~`635 ms` | ~`648 ms` | `0%` (`30` 次全冷启) | 每任务独立实例用后销毁 |
+| **Warm Pool（`target=8, boot_sem=4`）** | **`< 0.5 ms`** | **`< 1.5 ms`** | ~`20–420 ms`（视突发脉冲） | `90%–100%` 命中，击穿平滑降级 | 归还直接 `destroy()`，**0% 脏实例回池** |
+
+#### 沙箱暖池与快照上线 8 项核对清单
+- [ ] 是否严格遵守 **Destroy-on-Release**（使用过的沙箱归还后无条件销毁，绝不清洗后塞回暖池）？
+- [ ] 后台异步补池与池空按需冷启是否共用全局 `max_boot_concurrency` 信号量，防止 `Boot Storm` 打爆宿主机？
+- [ ] 暖池是否配置 `max_idle_age_s` 淘汰陈旧空实例，并支持模板版本更新时灰度滚动刷新旧池？
+- [ ] 是否使用利特尔法则 $K_{\min} = \lceil \lambda \cdot T_{\text{boot}} \rceil + B_{\text{burst}}$ 按真实突发到达率核算水位，并设池满 `429` 背压？
+- [ ] Firecracker 快照恢复是否启用 `VMGenID` + 熵重播 + 宿主机时钟同步 + 独立 Network Namespace 防克隆碰撞？
+- [ ] 针对重依赖镜像是否引入内存快照（`UFFD` 懒加载）消除 Python/Node 初始化 2–6 秒长尾？
+- [ ] 针对无 `/dev/kvm` 云主机上的 gVisor 负载，是否评估了小文件 Syscall 开销并启用 `tmpfs`/DirectFS 加速？
+- [ ] 进程优雅退出（`close()`）时是否强制取消后台补池协程并销毁池内全部残留空闲实例，实现零孤儿泄漏？
+
 ## 4. 融通精讲：开源书 × 公开课 × 标杆源码 × 论文合流
 
 ### 4.1 多源知识融通（统一视角与关键洞察）
@@ -344,13 +489,16 @@ if __name__ == "__main__":
 | 标杆源码 | `google/gvisor` | 无 KVM 环境替代边界、Sentry/Gofer 与 Docker/Firecracker 的四维隔离-延迟-GPU 选型光谱 | [`google/gvisor`](https://github.com/google/gvisor) |
 
 ## 5. 知识掌握清单
-- [ ] 能完整对比裸进程、Docker/`runc`、gVisor `runsc`、Firecracker MicroVM 四代隔离方案的安全边界、冷启与 IO 权衡
-- [ ] 理解 Firecracker 相比传统 QEMU 的核心裁剪设计（极简 Rust VMM + 仅 5 个 VirtIO 设备 + Jailer 纵深防御）
-- [ ] 掌握 gVisor 中 Sentry（用户态内核）与 Gofer（文件代理）的协作流程，能解释其高频小文件 IO 变慢的原因
-- [ ] 能用利特尔法则估算暖池水位 $K$，理解暖池“用后即毁、绝不复用脏沙箱”的安全铁律与突发降级机制
-- [ ] 理解 VM Snapshot & Restore（`userfaultfd` 按需缺页懒加载 + CoW 共享只读内存页）如何做到几十毫秒带依赖启动
-- [ ] 知道 MicroVM 快照克隆后必须处理熵重置（VMGenID / 重播随机数）与网络 MAC/IP 去重，防止不同租户生成相同密钥或冲突
-- [ ] 掌握 OverlayFS / `dm-thin` 等 Copy-on-Write 文件系统在多沙箱共享只读基础镜像时的零拷贝价值
+- [ ] **[L1]** 能完整对比裸进程、Docker/`runc`、gVisor `runsc`、Firecracker MicroVM 四代隔离方案的安全边界、冷启、GPU 支持与 IO 权衡
+- [ ] **[L1]** 理解 Firecracker 相比传统 QEMU 的核心裁剪设计（极简 Rust VMM + 仅 5 个 VirtIO 设备 + Jailer 纵深防御）
+- [ ] **[L1]** 掌握 gVisor 中 Sentry（用户态内核）与 Gofer（文件代理）的协作流程，能解释其高频小文件 IO 变慢的原因与优化方向
+- [ ] **[L2]** 能用利特尔法则 $K_{\min} = \lceil \lambda \cdot T_{\text{boot}} \rceil + B_{\text{burst}}$ 精确估算暖池水位，并解释补池信号量如何防 `Boot Storm`
+- [ ] **[L2]** 理解暖池 **Destroy-on-Release（用后即毁、绝不复用脏沙箱）** 的安全铁律与池空优雅降级机制
+- [ ] **[L2]** 理解 VM Snapshot & Restore（`userfaultfd` 按需缺页懒加载 + CoW 共享只读内存页）如何把 512 MiB 快照压至 ~33 MiB 实占与 ~30 ms 恢复
+- [ ] **[L2]** 知道 MicroVM 快照克隆后必须处理熵重置（`VMGenID` / 重播随机数）、时钟同步与网络 MAC/IP 去重，防多租户密钥碰撞
+- [ ] **[L3]** 掌握 OverlayFS / `dm-thin` / OverlayBD 等 Copy-on-Write 与块级按需加载文件系统在零拷贝镜像派生中的作用
+- [ ] **[L3]** 能设计长空闲等待（人工审批 / 2FA）Agent 的 MicroVM `Pause / Resume` 休眠与唤醒流转，平衡内存成本与状态连续性
+- [ ] **[L3]** 能在无 KVM 与有裸金属 KVM 两种集群环境下，为 Coding / Browser / GPU-ML 三类负载给出端到端沙箱选型与容量核算
 
 ## 6. 本地动手 Lab
 > **Kata 快速开练（红→绿 TDD）**：打开 `./labs/exercise.py` 补全 `# TODO(Kata)`，运行 `python scripts/run-labs.py --node microvm-warmpool` 验证（参考实现 `--mode solution --no-record`，故障演练 `--mode bugs`）。
@@ -363,6 +511,11 @@ if __name__ == "__main__":
 ### Lab 2：接入 `WarmPoolManager` 压测对比与突发流量降级演练
 1. 启用 `WarmPoolManager(target_size=6, max_boot_concurrency=3)` 重跑相同的 50 次并发请求，对比冷启 vs 暖池的 Acquire P50 / P95 / P99 延迟（预期 P50 从数百毫秒骤降至 < 5ms）。
 2. 构造一次**突发流量峰值**（并发度拉升至 `12`，瞬间超过池水位 `target_size=6`），验证系统是否平滑降级到 `cold_fallbacks` 而无报错卡死，并在峰值过后异步自动补满暖池；若本地有支持 KVM 的 Linux 环境，额外安装 `runsc` 体验一次 `docker run --runtime=runsc` 并对比执行 `python -m pytest` 的耗时差异。
+
+### Stretch Challenges（云端平台级进阶挑战）
+1. **Challenge 1 · 预测式弹性水位暖池（Adaptive EWMA WarmPool）**：扩展 `WarmPoolManager`，用滑动窗口实时统计请求到达率 $\lambda(t)$ 与实测 $T_{\text{boot}}$，每隔 5 秒动态重算 $K_{\text{target}} = \text{clamp}(\lceil \lambda \cdot T_{\text{boot}} \cdot 1.5 \rceil, K_{\min}, K_{\max})$，验证潮汐流量下兼顾 98%+ 命中率与最低空闲内存占用。
+2. **Challenge 2 · 多模板混合暖池与 LRU 内存预算驱逐**：线上同时存在 `python-ds`、`node-next`、`rust-cargo` 三套模板，但宿主机只批了 `16 GiB` 预热池总内存预算——实现跨模板按热度的动态配额分配与冷模板空闲槽位淘汰。
+3. **Challenge 3 · Firecracker 真实快照与 `VMGenID` 验证（Linux + `/dev/kvm` 可选）**：在支持嵌套 KVM 的云主机上实测 `firecracker` 启动、触发 `PUT /snapshot/create`、用 `PUT /snapshot/load` 并发恢复 5 台 MicroVM，实测恢复时间并验证各实例 `uuid4` 与系统时钟完全独立无冲突。
 
 ## 7. 过关自检题（含折叠参考要点）
 
@@ -405,5 +558,60 @@ if __name__ == "__main__":
 
 - **随机数熵相同（PRNG Cloning Bug）**：100 个 VM 恢复自同一份内存页，意味着它们 Guest 内核里的随机数池状态一模一样！如果未重置熵源，多个租户可能生成完全相同的 UUID、TLS Session Key 或临时加密密钥。解法是在恢复后通过 `VMGenID` 设备通知 Guest 内核强制重播随机数，或在宿主机注入独立种子。
 - **网络与时间状态冲突**：所有克隆体初始拥有相同的 MAC/IP 地址、ARP 缓存与冻结时的旧系统时钟，必须在恢复钩子中为每个实例分配独立 TAP/网络命名空间（通过宿主机侧 NAT 映射）并同步最新时间（`virtio-clock` / NTP 矫正）。
+
+</details>
+
+5. **【L2 · 定量计算】假设某个 Coding Agent 平台峰值请求到达率 $\lambda = 20\text{ req/s}$，使用普通容器冷启（含环境初始化）需 $T_{\text{boot}} = 1.5\text{ s}$，单空容器占 `120 MiB` RAM；切换到 Firecracker + UFFD 快照后恢复时间降至 `0.05 s`，单预热槽仅占 `35 MiB` 实占 RAM。请按利特尔法则分别计算两种方案抗稳态所需的最小暖池水位与常驻内存开销。**
+
+<details>
+<summary>参考思路与精确手算过程</summary>
+
+- **普通容器方案**：$K_1 = \lceil 20 \times 1.5 \rceil = \mathbf{30}$ 个常驻预热槽（未含突发余量），常驻预热内存 $30 \times 120\text{ MiB} = \mathbf{3.60\text{ GiB}}$，且后台补池并发必须 $\ge 30$ 才不会在稳态被掏空。
+- **Firecracker + UFFD 快照方案**：$K_2 = \lceil 20 \times 0.05 \rceil = \mathbf{1}$ 个（加安全缓冲 `3–4` 个即可），常驻预热内存仅 $4 \times 35\text{ MiB} = \mathbf{140\text{ MiB}}$（内存缩减 **25.7×**！），而且哪怕突发打穿暖池，冷降级也只需 50 ms 而非 1,500 ms。
+
+</details>
+
+6. **【L2/L3 · 生产排障审计】下面这段暖池 `release()` 与 `acquire()` 片段存在 3 处生产级致命缺陷，请逐一指出并修复：**
+
+```python
+async def acquire(self):
+    if not self.ready.empty():
+        return self.ready.get_nowait()
+    return await self.backend.boot()  # 池空直接冷启
+
+async def release(self, inst):
+    await self.backend.exec(inst, "rm -rf /workspace/* /tmp/*")
+    if not self.ready.full():
+        self.ready.put_nowait(inst)   # 清洗后放回暖池省钱！
+```
+
+<details>
+<summary>参考思路与 3 处缺陷逐一拆解</summary>
+
+1. **缺陷 1（安全 P0：违反 Destroy-on-Release 脏沙箱回池）**：`rm -rf /workspace/* /tmp/*` 无法清除恶意代码遗留的后台进程、被篡改的 Python `site-packages`、`/dev/shm` 共享内存文件或内核状态，下个租户直接沦陷！**修复**：`release()` 必须无条件调用 `await self.backend.destroy(inst)`。
+2. **缺陷 2（并发雪崩：池空冷启未受 `boot_sem` 限流且未唤醒后台补池）**：突发 50 个请求同时看到 `ready.empty()` 会并发起 50 个 `boot()` 打穿宿主机 IOPS（Boot Storm），且正常弹出后也没有触发 `_replenish_event.set()` 及时补池。**修复**：冷启与后台补池共用 `async with self._boot_sem:`，每次弹出立即唤醒补池。
+3. **缺陷 3（过期槽位与竞态异常）**：高并发下 `if not self.ready.empty(): get_nowait()` 存在检查到取出的竞态（应直接 `try: get_nowait() except QueueEmpty:`），且缺少 `max_idle_age_s` 过期淘汰检查。
+
+</details>
+
+7. **【L3 · Staff 级 3 轮连环架构追问】你要为一家 AI Coding SaaS 设计覆盖全球用户的多租户代码执行沙箱底座（日均 50 万次代码执行 + 支持 30 分钟长程交互调试会话），面试官连续追问：**
+   - **Turn 1**：面对 90% 的纯 CPU Coding 负载和 10% 需要运行 CUDA/PyTorch 算子的 GPU 负载，你如何统一抽象隔离后端？（提示：Firecracker 能不能直接跑 CUDA？）
+   - **Turn 2**：用户启动一个 Coding 会话后经常离开 20 分钟再回来继续改同一份 2 GB 仓库，你如何设计“热运行 → 休眠快照 → 秒级唤醒”的状态机，既不浪费宿主机 RAM 又不让用户丢进度？
+   - **Turn 3**：如果恶意用户在你的沙箱里试图挖矿、发动内网探测、或者借快照恢复瞬间制造磁盘 CoW 写放大把宿主机 SSD 写爆，你的四层防御体系怎么守住？
+
+<details>
+<summary>参考思路与 Staff 级三轮连环应答框架</summary>
+
+- **Turn 1（异构双引擎统一 Sandbox API）**：
+  - Firecracker 为追求极简安全面刻意砍掉了完整 PCIe 总线，**原生不支持 GPU 直通**！
+  - 因此在统一 `SandboxBackend` 控制面下分两条执行泳道：① **90% CPU 泳道**跑在支持 `/dev/kvm` 的裸金属集群上，用 **Firecracker + Jailer + UFFD 快照 + OverlayBD/dm-thin CoW**，实现 ~50 ms 恢复与超高密度混部；② **10% GPU 泳道**调度至独立 GPU 节点池，采用 **Kata Containers（Cloud Hypervisor / QEMU）+ VFIO / MIG 物理切分**（或强隔离独占短命 GPU Pod），兼顾硬件隔离与 CUDA 能力。
+- **Turn 2（分层 Pause / Resume 生命周期状态机）**：
+  - 定义 `RUNNING -> PAUSED_HOT_DISK -> ARCHIVED_OBJSTORE` 三级状态：会话空闲 `> 60 s` 即触发 Firecracker `Pause`，将脏内存页增量与 CoW 磁盘差分层写入本地 NVMe 缓存并释放全部宿主机 RAM；空闲 `> 10 min` 异步归档至 S3/GCS 对象存储并清理本地盘；
+  - 用户 20 分钟后发来下一条消息时，调度器优先调度回本地有缓存的宿主机（或从对象存储经 UFFD 按需拉取热点页），**`< 200 ms` 完整复活进程、内存变量与 2 GB 仓库修改现场**！
+- **Turn 3（防挖矿 / 防 SSRF / 防 CoW 写爆四层纵深）**：
+  - ① **算力与寿命硬顶**：Firecracker 内置 vCPU 限额 + Jailer `cgroups` 配额 + 单命令与会话总 CPU 时间配额，超时强制冻结，彻底熄灭挖矿 ROI；
+  - ② **网络零信任出口**：默认 `--network=none`；需联网模板强制走独立 TAP + 宿主机 Egress Proxy，封死 RFC1918/元数据 IP 并按域名白名单与带宽令牌桶限流（防 DDoS 肉鸡）；
+  - ③ **磁盘与 IO 令牌桶**：每个 `virtio-block` 配置 Firecracker 原生 IOPS/Bandwidth Rate Limiter 与严格 CoW 差分层容量上限（如 `max_diff_size = 2 GiB`），写满直接返回 `ENOSPC` 隔离在单沙箱内，绝不波及宿主机 SSD 与邻居租户；
+  - ④ **凭据外置 + 毁旧建新**：密钥永不进沙箱内存，通过边界代理动态注入；任务终止一律 Destroy-on-Release 并记录完整审计日志。
 
 </details>

@@ -15,7 +15,7 @@ order: 1
   4. **生产故障演练（Bugs）**：`python scripts/run-labs.py --node eval-harness-ci --mode bugs`
 
 ## 实验目标
-1. 实现无偏能力上限估计量 `pass@k` 与生产可靠性指标 `pass^k`，戳破“高 `pass@3`、低 `pass^3`”的 Demo 幻觉。
+1. 实现无偏能力上限估计量 `pass@k` 与生产可靠性指标 `pass^k`，报表的 pass^k 使用有限样本组合数估计，调用 pass_pow_k 时传 exact_hypergeom=True。区分“高 `pass@3`、低 `pass^3`”的 Demo 幻觉。
 2. 实现 L1 环境终态断言 + L2 步数/禁用工具安全策略的双层确定性评分器与多试验指标聚合。
 3. 实现多维 CI 回归门禁：当 `pass^k` 退化超阈值、出现任何安全违例或成本/延迟暴涨时自动阻断合并。
 
@@ -186,8 +186,8 @@ class TestEvalHarnessCI(unittest.TestCase):
         self.assertAlmostEqual(summary["pass@1"], 88.89, places=2)
         # pass@3: (1 + 1 + 1)/3 = 100.0%
         self.assertAlmostEqual(summary["pass@3"], 100.0, places=2)
-        # pass^3: (1.0 + (2/3)^3 + 1.0)/3 = (2 + 8/27)/3 = 76.54%
-        self.assertAlmostEqual(summary["pass^3"], 76.54, places=2)
+        # pass^3: (1 + 0 + 1)/3 = 66.67% (finite-sample benchmark)
+        self.assertAlmostEqual(summary["pass^3"], 66.67, places=2)
         self.assertEqual(summary["security_violations"], 0)
         self.assertEqual(summary["p95_latency_ms"], 200.0)
 
@@ -406,7 +406,7 @@ class EvalHarness:
         n_tasks = len(tasks)
         p_at_1 = sum(pass_at_k(k_trials, sum(x.passed for x in xs), 1) for xs in by_task.values()) / n_tasks
         p_at_k = sum(pass_at_k(k_trials, sum(x.passed for x in xs), k_trials) for xs in by_task.values()) / n_tasks
-        p_pow_k = sum(pass_pow_k(k_trials, sum(x.passed for x in xs), k_trials) for xs in by_task.values()) / n_tasks
+        p_pow_k = sum(pass_pow_k(k_trials, sum(x.passed for x in xs), k_trials, exact_hypergeom=True) for xs in by_task.values()) / n_tasks
         sec_violations = sum(
             1
             for t in tasks

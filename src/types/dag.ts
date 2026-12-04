@@ -34,7 +34,13 @@ export interface DagWidgetMeta {
     | 'pd-disagg-router-sim'
     | 'mcp-a2a-inspector'
     | 'context-budget-sim'
-    | 'grpo-loss-mask-sim';
+    | 'grpo-loss-mask-sim'
+    | 'camel-security-sim'
+    | 'nvfp4-quant-sim'
+    | 'seq-packing-sim'
+    | 'warmpool-sandbox-sim'
+    | 'codeact-vs-json-sim'
+    | 'cascade-gqa-sim';
   title: string;
   subtitle: string;
 }

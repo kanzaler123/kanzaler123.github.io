@@ -45,6 +45,16 @@ print(f"PD 物理分离 Disagg | 老客单步耗时 = {pd_p99:6.1f} ms (100% 零
   2. **Piggybacking（搭便车）**：把少量 Decode Token 拼进 Prefill Chunk 同批前向，免费白嫖权重带宽；
   3. **PD Disaggregation（预填充-解码分离）**：Prefill 与 Decode 拆到独立节点池，靠高速 RDMA 异步传 KV Cache。
 
+### 0.4 初学者常见误区（Myth vs Reality）
+
+| 常见误区（Myth） | 工程真相（Reality） |
+| :--- | :--- |
+| **误区 1**：Chunked Prefill 的块大小 `chunk_size` 设得越小（如 64 或 128），Decode 越平滑、整体性能越好。 | **严重适得其反！** 切得小于硬件 Roofline 拐点 $T^*$（H100 约 295）会让 Prefill 自身退回 Memory-bound 多读 $K$ 遍权重，同时让历史 KV Cache 被重复读取 **$\frac{K}{2}P$ 倍**，长文本 TTFT 与总吞吐双双塌方！黄金区恒在 **`512–2048`**。 |
+| **误区 2**：Chunked Prefill 只改变调度顺序，既不增加计算量也不增加显存带宽流量。 | 线性层 FLOPs 确实不变，但 **Attention 的历史 KV Cache 读取量呈切块数 $K$ 线性膨胀**（$R_{\text{KV}} \approx \frac{K}{2}P$）！当上下文达到 32K–128K 且分块较细时，重读 KV 的 HBM 代价非常显著，这正是超长上下文需要演进到 PD 分离的核心原因之一。 |
+| **误区 3**：PD 分离架构比 Chunked Prefill 先进一代，所以只要是多机集群就应该无脑上 PD 分离。 | PD 分离高度依赖 **高带宽低延迟互联（NVLink / 400G IB RDMA）** 与 **逐层流水传输**！若跨机只有普通 100G 以太网（有效 ~10 GB/s）跑 70B 16K Prompt（5 GB KV），裸传 KV 就要平添 **400–500 ms TTFT**，反而完败给机内 Chunked Prefill！ |
+| **误区 4**：压测 Chunked Prefill 时连续发送同一篇 16K 长文章，发现 TTFT 只有 40 ms，证明优化效果逆天。 | **大概率触发了 Prefix Caching / RadixAttention 作弊！** 第 2 条起直接 100% 命中前缀缓存、0 计算跳过 Prefill！测真实 Prefill 干扰必须给每条长 Prompt 头部拼接**唯一随机 UUID** 或关闭前缀缓存。 |
+| **误区 5**：PD 分离上线时按 `1:1` 固定切好 Prefill 节点和 Decode 节点，就能永远稳态最优。 | 真实业务的 Input/Output 长度比随昼夜剧烈潮汐变化（白天文档 RAG 呈 `12K:256` 需 `P:D = 3:1`；夜间代码/推理 CoT 呈 `512:4K` 需 `P:D = 1:4`）；静态死配比会造成一侧排队雪崩、另一侧 GPU 大量空转，生产必须具备弹性 P/D 角色切换。 |
+
 ## 1. 为什么必须解决它？（第一性原理与真实痛点）
 
 LLM 推理的两个阶段在硬件瓶颈上呈现出**极端撕裂的物理不对称性**。以单张 **H100 SXM**（BF16 Tensor Core $989\text{ TFLOPS}$，HBM3 带宽 $3.35\text{ TB/s}$，Roofline 拐点 $\text{AI}_{\text{ridge}} \approx 295\text{ FLOPs/Byte}$）运行 **Llama-3-8B（BF16，权重 $16\text{ GB}$）** 为例：
@@ -147,6 +157,65 @@ $$
 | **PD 分离 + 逐层 RDMA** | **大规模集群 + 长上下文 + 严格双 SLO** | 彻底零干扰、P/D 可独立选硬件与 TP/EP、Goodput 最高 | 需要 400G IB/NVLink、动态调整 P:D 配比应对流量潮汐 |
 | **混合形态（PD + Prefill 侧 Chunk）** | 超大生产集群（如 DeepSeek / Mooncake） | Prefill 池内防巨长请求饿死短 Prompt，Decode 池零干扰 | 调度与 Prefix Cache 路由系统复杂度最高 |
 
+### 2.5 端到端手算案例（Worked Numerical Walkthrough）
+
+让我们用 **Llama-3-70B（BF16，$L=80, n_{\text{kv}}=8, d_h=128 \Rightarrow M_{\text{KV/tok}} = 320\text{ KB/tok}$）** 在 **4×H100 TP=4（聚合算力 ~2000 TFLOPS 有效、聚合 HBM 带宽 12 TB/s）** 上处理 **16K 长 Prompt（总 KV = $5.0\text{ GB}$）**，把 **Chunked Prefill KV 重复读 U 型曲线** 与 **PD 分离逐层 RDMA + P:D 配比** 算个彻底：
+
+1. **手算一：Chunked Prefill 切块数 $K$ 对历史 KV 重复读量的精确放大**
+   - 设 $P = 16{,}384$，总 KV 体积 $V_{\text{KV}} = 5.0\text{ GB}$，分别取 `C = 16384 / 2048 / 1024 / 128`：
+     - **`C = 16384 (K=1, 无分块)`**：Attention 读 KV = $1 \times 5.0 = 5.0\text{ GB}$，TTFT 最短（~160 ms），但在线 Decode 老客直接吃下 **160+ ms Generation Stall**！
+     - **`C = 2048 (K=8)`**：历史 KV 读取倍数为 $\frac{K+1}{2} = 4.5\times \Rightarrow 22.5\text{ GB}$（在 12 TB/s 聚合带宽下仅多花 $1.9\text{ ms}$！），而每步耗时被死锁在 ~22 ms，老客完全无感！
+     - **`C = 1024 (K=16)`**：读取倍数 $8.5\times \Rightarrow 42.5\text{ GB}$（仅多花 $3.5\text{ ms}$），单步锁死在 ~14 ms，**黄金甜点区**！
+     - **`C = 128 (K=128, 反例)`**：不仅跌破 H100 拐点 $T^* \approx 295$ 导致 140 GB 权重多读 128 遍（单读权重就飙到 `128 × 11.7 ms = 1,497 ms`！），历史 KV 读取倍数更是炸到 **$64.5\times = 322.5\text{ GB}$**，TTFT 恶化接近 **$10\times$**！
+
+2. **手算二：PD 分离下 400G IB 整包传输 vs 逐层异步流水（Layer-wise Streaming）**
+   - 跨机单口 400G IB 有效带宽按 $40\text{ GB/s}$ 计（TP=4 每张卡各自传自己那 $1/4$ KV 即 $1.25\text{ GB}$，走 4 口聚合可达 $160\text{ GB/s}$；此处先算单链路对齐 5.0 GB）：
+     - **朴素整包传输**：等 80 层全算完再发 $5.0\text{ GB}$ $\Rightarrow$ 暴露传输延迟 = $5.0 / 40 = \mathbf{125\text{ ms}}$；
+     - **逐层异步 RDMA Streaming**：每层 KV 体积仅 $5.0\text{ GB} / 80 = \mathbf{64\text{ MB}}$，单层传输仅需 $64\text{ MB} / 40\text{ GB/s} = \mathbf{1.60\text{ ms}}$；而该层 Prefill 计算耗时约 **$2.0\text{ ms} > 1.60\text{ ms}$**！因此第 $0 \dots 78$ 层传输被 100% 隐藏在计算后，最终暴露尾延迟仅剩最后 1 层 **$1.60\text{ ms}$**（立砍 **78× 传输开销**！）。
+
+3. **手算三：不同业务画像下的最优 `Prefill : Decode` 节点配比**
+   - 假设单 Prefill 节点满载产能 $R_P = 30{,}000\text{ input tok/s}$，单 Decode 节点在 `TPOT <= 35 ms` 下满载产能 $R_D = 2{,}500\text{ output tok/s}$：
+     - **长文档 RAG 业务（平均 Input = 12,000, Output = 256）**：每 QPS 消耗 Prefill 占比 $12000/30000 = 0.40$ 节点、Decode 占比 $256/2500 = 0.102$ 节点 $\Rightarrow$ 最优配比 **$N_P : N_D \approx 4 : 1$**；
+     - **深度思考 Reasoning 业务（平均 Input = 512, Output = 4,096）**：每 QPS 消耗 Prefill $512/30000 = 0.017$ 节点、Decode $4096/2500 = 1.64$ 节点 $\Rightarrow$ 最优配比瞬间反转为 **$N_P : N_D \approx 1 : 96$（工程中约 1:8–1:16 配共享小池）**！
+
+### 2.6 推理调度架构选型决策树与权衡矩阵
+
+```mermaid
+flowchart TD
+    START["生产集群推理调度架构选型"] --> Q1{"部署规模为单机/中小集群 或 跨机无 400G IB RDMA?"}
+    Q1 -->|"是"| CP["首选 Chunked Prefill (vLLM V1 / SGLang 默认)<br/>设 max_num_batched_tokens = 512-2048 兼顾双 SLO"]
+    Q1 -->|"否 (大规模集群 + 400G IB / NVLink)"| Q2{"是否存在极端双 SLO 冲突 / 32K+ 长上下文 / 大 MoE EP 冲突?"}
+    Q2 -->|"否 (常规短中等对话)"| CP_SCALE["多副本 Chunked Prefill + 前缀感知路由<br/>运维最简, 避免跨机状态复杂度"]
+    Q2 -->|"是"| Q3{"业务是否有高比例跨轮/跨用户共享前缀 (多轮 Agent / RAG)?"}
+    Q3 -->|"是"| MOON["KVCache 中心化 PD 分离 (Mooncake / NIXL + LMCache)<br/>GPU/DRAM/SSD 分层池 + 逐层 RDMA + 过载早拒"]
+    Q3 -->|"否 (独立长请求为主)"| DIST["标准 PD 分离 (DistServe / SGLang PD Bootstrap)<br/>独立优化 P/D 并行拓扑 + 潮汐弹性扩缩 P:D 比例"]
+```
+
+| 决策维度 | 传统 Prefill-First CB | Chunked Prefill (vLLM V1) | 标准 PD 分离 (DistServe) | KVCache 中心化 PD (Mooncake) |
+| :--- | :--- | :--- | :--- | :--- |
+| **硬件网络门槛** | 任意单卡/集群 | 任意单卡/集群 | NVLink 或 400G IB RDMA | 400G IB + 多级 DRAM/SSD 池 |
+| **长 Prompt 下 P99 TPOT** | 极差（百毫秒卡顿） | **良–优（压降 70%+）** | **极致（零干扰）** | **极致（零干扰）** |
+| **P/D 并行拓扑解耦** | 强耦合 | 强耦合 | **完全解耦（含 MoE EP）** | **完全解耦** |
+| **多轮 Agent 共享前缀** | 仅单机本地缓存 | 仅单机本地缓存 | 需外挂路由粘滞 | **全局 KVCache 池跨机零重算复用** |
+| **系统与运维复杂度** | 低 | 低（开箱即用） | 高（Bootstrap + 弹性 P:D） | 极高（全局 Conductor + 早拒机制） |
+
+### 2.7 生产级排障实录（Production War Stories & Debugging Playbook）
+
+#### 事故一：为追求极致丝滑把 `max_num_batched_tokens` 压到 256，上线后长文档 TTFT 暴涨 3.2×！
+- **现场症状**：运维发现 TPOT 偶尔有 35 ms 波动，想通过激进缩小 Chunk 把单步压到 15 ms，于是把 H100 上 vLLM 的 `--max-num-batched-tokens` 从 `2048` 改成了 `256`；结果 TPOT 仅改善了 3 ms，16K RAG 请求的 P95 TTFT 却从 `650 ms` 惨跌到 `2,100 ms`，整卡吞吐直接腰斩。
+- **排查根因**：`256` 直接跌破 H100 的 Roofline 拐点 $T^* \approx 295$（且扣除并发 Decode Token 后每步仅剩不到 200 个 Prefill Token！），不仅导致线性层权重被迫多读 64 遍退回 Memory-bound，还触发了 `K=80` 的历史 KV 疯狂重复读！
+- **根治方案**：在 H100 上严守底线 `max_num_batched_tokens >= 1024`（推荐甜点 `1024–2048`），将 `256` 回调至 `1536` 后，P95 TTFT 立刻回落至 `680 ms` 且 P99 TPOT 稳居 `24 ms` 以内。
+
+#### 事故二：在 100G RoCE 集群硬上 PD 分离跑 70B 32K 总结，Goodput 反而不如混部 Chunked Prefill！
+- **现场症状**：团队照搬顶级论文在 16 卡（2 机 × 8 卡，机间仅 100G RoCE、无逐层流水）部署了 PD 分离，结果 32K 总结业务上线后 P95 TTFT 暴涨 420 ms、端到端 Goodput 比原 Chunked Prefill 还低 28%。
+- **排查根因**：算账即破案——70B 32K BF16 KV 高达 **10 GB**，在 100G RoCE（有效 ~10 GB/s）下整包传输耗时直接高达 **1,000 ms**（即便 2 口聚合仍耗 500 ms），传输时间甚至超过了 Prefill 计算时间本身！
+- **根治方案**：① 在现有 100G 机间网络条件下，立刻切回**单机 8 卡内做机内 NVLink PD 分离**（或直接开 Chunked Prefill + FP8 KV Cache）；② 等升级 400G IB 后，开启 **FP8 KV 传输（体积减半）+ NIXL/Mooncake 逐层异步流水传输** 再跨机 PD 分离。
+
+#### 事故三：大促晚间流量从 RAG 转为长思考（Reasoning CoT），静态 2:2 PD 集群 Decode 池雪崩、Prefill 池空转 85%！
+- **现场症状**：白天知识库问答（长输入短输出）期间 16 台 Prefill + 16 台 Decode 负载各占 75% 极其和谐；晚间大量用户开启深度推理思考模式（短输入 + 4K 长思维链），Decode 池队列爆满 TPOT 飙至 140 ms、大量触发抢占，而 Prefill 池 GPU 利用率跌至 12% 全员躺平。
+- **排查根因**：静态锁死 `P:D = 1:1` 无法适应 I/O 比从 `10:1` 到 `1:8` 的剧烈切换，且缺少过载早拒机制导致 Decode 池被积压请求撑爆 KV。
+- **根治方案**：① 在全局调度器实现 **基于双池队列水位的动态 P↔D 角色热切换**（模型权重本就完全相同！只需平滑排空某台空闲 Prefill 节点即可在秒级切换为 Decode 实例并注册进路由表）；② 借鉴 Mooncake 引入 **基于 TTFT 预测的早期拒绝（Early Rejection）** 兜底洪峰，确保在池内服务的所有请求 100% 守住双 SLO。
+
 ## 3. 工程实战与最小可运行代码
 
 ### 代码一：Chunked Prefill 干扰与 Roofline 延迟离散事件模拟器（纯 Python 零依赖即可运行）
@@ -219,6 +288,29 @@ if __name__ == "__main__":
     for cs in [None, 4096, 2048, 1024, 512, 128]:
         simulate(cs)
 ```
+
+**预期定量输出对照表（`chunked_prefill_sim.py` · 16K 长 Prompt 注入 8 条在线 Decode 流）**：
+
+| 调度配置 | 长 Prompt TTFT (ms) | Decode TPOT P50 (ms) | Decode TPOT P95 (ms) | Decode TPOT P99 (ms) | 工程形态解读 |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **`No-Chunk` (传统混部)** | ~1,615 ms | ~18.9 ms | ~18.9 ms | **~1,634 ms** | **灾难性 Generation Stall**（老客卡死 1.6 秒！） |
+| **`Chunk=4096`** ($K=4$) | ~1,656 ms | ~18.9 ms | ~418 ms | ~425 ms | 仍有明显近半秒卡顿，不满足低延迟互动 SLO |
+| **`Chunk=2048`** ($K=8$) | ~1,705 ms | ~18.9 ms | ~216 ms | ~224 ms | 显著改善，适合宽裕吞吐型场景 |
+| **`Chunk=1024`** ($K=16$) | ~1,810 ms | ~18.9 ms | ~116 ms | **~122 ms** | 8B 在单 4090 上较均衡（H100 上对应 ~24 ms！） |
+| **`Chunk=512`** ($K=32$) | ~2,015 ms | ~18.9 ms | ~65 ms | **~69 ms** | P99 卡顿较无分块狂降 **23×**，TTFT 仅增 ~24% |
+| **`Chunk=128`** ($K=128$, 反例) | **~3,650 ms** (暴涨!) | ~28.5 ms | ~31.0 ms | ~33.5 ms | 跌破拐点 $T^*$ + 64× KV 重读，TTFT 彻底恶化！ |
+
+*(注：在算力强 6× 的 H100 上，上述 `Chunk=1024/2048` 的单步延迟等比压缩至 `20–35 ms`，成为单卡/单机默认黄金甜点。)*
+
+**Chunked Prefill & PD 分离上线前 8 项工程检查清单**：
+1. 设定 `max_num_batched_tokens`（Chunk Size）前先算清目标 GPU 的 Roofline 拐点 $T^* = \text{Peak}/\text{BW}$，严禁低于 $T^*$ 触发权重反复重读；
+2. 压测混合干扰流时务必给每条长 Prompt 加唯一随机前缀（或关闭前缀缓存），严防 Prefix Cache 制造虚假零卡顿假象；
+3. 同时监控 **TTFT P95** 与 **Decode ITL/TPOT P99** 双曲线，而非只看平均吞吐或 P50；
+4. 决定上跨机 PD 分离前，先精确手算 $P \cdot M_{\text{KV/tok}} / \text{BW}_{\text{link}}$；跨机带宽低于 200–400G 时优先机内 NVLink PD 或 Chunked Prefill；
+5. 跨机 PD 分离必须开启 **逐层异步 RDMA 流水传输（NIXL / Mooncake `KVConnector`）** 与 **FP8 KV Cache 量化**，把暴露传输延迟压到最后 1 层；
+6. 在 SGLang / vLLM V1 PD 架构中配置非阻塞 Bootstrap 握手与预留超时回收机制，防止异常 Prefill 挂死泄漏 Decode 端 KV 槽位；
+7. 根据历史业务 Input/Output 分布配置 **弹性 P:D 角色切换策略**，应对白昼 RAG 与夜间 CoT Reasoning 流量潮汐；
+8. 为洪峰场景配置类似 Mooncake 的 **过载早期拒绝（Early Rejection）**，守住存量在线请求的 Goodput 红线。
 
 ### 代码二：单卡 vLLM / SGLang 混合干扰流真实 SSE 压测客户端
 
@@ -379,16 +471,27 @@ $$
 
 
 ## 5. 知识掌握清单
-- [ ] 能用 Roofline 算术强度（$\text{AI}_{\text{GEMM}} \approx T$）解释 Prefill 与 Decode 的物理不对称性
-- [ ] 能定量说明传统 Continuous Batching 遭遇长 Prompt 时产生 Generation Stall 的根本原因
-- [ ] 理解 Chunked Prefill 的 Piggybacking 机制：为何混入 Decode Token 几乎不增加线性层耗时
-- [ ] 能推导将长度 $P$ 的 Prompt 切为 $K$ 块时，KV Cache 重复读取量扩大到 $\approx \frac{K}{2}P$ 的负面代价
-- [ ] 能手算任意 GQA/MLA 模型在给定序列长度下的 KV Cache 体积，并换算不同互联介质的传输耗时
-- [ ] 理解 PD 分离中逐层异步流水传输（Layer-wise Streaming）如何隐藏 RDMA 传输延迟
-- [ ] 能结合集群规模、互联带宽、Prompt 长度分布与双 SLO 要求，在 Chunked Prefill 与 PD 分离之间做出清晰架构选型
+- [ ] `[L1]` 能用 Roofline 算术强度（$\text{AI}_{\text{GEMM}} \approx T$）解释 Prefill（算力受限）与 Decode（带宽受限）的物理不对称性
+- [ ] `[L1]` 能定量说明传统 Continuous Batching 遭遇长 Prompt 时产生 Generation Stall 的根本原因
+- [ ] `[L1]` 理解 Chunked Prefill 的 Piggybacking 机制：为何混入 Decode Token 几乎不增加线性层耗时
+- [ ] `[L2]` 能推导将长度 $P$ 的 Prompt 切为 $K$ 块时，KV Cache 重复读取量扩大到 $\approx \frac{K}{2}P$ 的负面代价，并解释 `chunk_size` 为何存在 U 型甜点
+- [ ] `[L2]` 能手算任意 GQA/MLA 模型在给定序列长度下的 KV Cache 体积，并换算 NVLink / 400G IB / 100G RoCE 的传输耗时
+- [ ] `[L2]` 理解 PD 分离中逐层异步流水传输（Layer-wise Streaming）如何将暴露延迟压缩至 $\frac{1}{L} T_{\text{xfer}}$
+- [ ] `[L2]` 能读懂 vLLM V1 统一 `token_budget` 调度循环与 SGLang 非阻塞 Bootstrap 单边 RDMA Write 握手流程
+- [ ] `[L3]` 能基于 Input/Output 长度分布计算集群最优 `Prefill : Decode` 实例配比，并解释业务潮汐下静态配比失效的原因
+- [ ] `[L3]` 深入理解 Mooncake KVCache-Centric 分布式缓存池、全局感知路由与基于 TTFT 预测的 Early Rejection 如何最大化双 SLO Goodput
+- [ ] `[L3]` 能结合集群规模、互联带宽、I/O 长度方差与 MoE 并行冲突，在 Chunked Prefill、DistServe 与 Mooncake 间做出精准选型
 
 ## 6. 单卡适配动手 Lab
 > **TDD Kata 快速入口**：先在 `./labs/exercise.py` 实现混部 / Chunked Prefill / PD 分离干扰模拟器与 Goodput 计算器，再运行 `python scripts/run-labs.py --node chunked-pd-serving`（`--mode bugs` 复现 Generation Stall 与过碎 Chunk 二次 KV 重读）。
+
+### Kata 输入/输出验证契约
+
+| 核心验收模块 | 输入契约 | 必须通过的关键不变量 |
+| :--- | :--- | :--- |
+| **Chunked Prefill 干扰模拟器** | 并发 Decode 数、长 Prompt 长度 $P$、Chunk 尺寸 $C$、硬件 Roofline | 精确复现 `No-Chunk` 巨大 P99 卡顿、黄金区间 `C=512..2048` 压平 TPOT、以及过碎 `C=128` 引发的 TTFT 恶化 |
+| **PD 传输与逐层流水模型** | 模型 GQA/MLA 参数、序列长 $P$、层数 $L$、链路带宽 | 准确算出单 Token KV 字节数、整包传输时间与逐层重叠后仅剩单层的暴露尾延迟 |
+| **双 SLO Goodput 评估器** | 请求流 `(ttft, tpot)` + 双红线阈值 | 准确剔除任一指标违约的请求，识别最大有效产能配比 |
 
 ### Lab 1：单卡 vLLM / SGLang 混合干扰压测实验（`./labs/lab1_chunked_prefill_bench.py`）
 1. **实验步骤**：在单卡上用 vLLM（例如 `vllm serve Qwen/Qwen2.5-3B-Instruct --max-model-len 16384`）依次在以下 4 组配置下运行第 3 节的混合干扰脚本：① 关闭 Chunked Prefill（`--no-enable-chunked-prefill`）；② 开启并设 `--max-num-batched-tokens 512`；③ `1024`；④ `2048`。采集 8 条短流的 P50 / P95 / P99 ITL（TPOT）以及长请求的 TTFT，绘制延迟对比柱状图。
@@ -400,9 +503,15 @@ $$
 2. **预期量化验证**：对 16K 输入 + 512 输出的典型 Agent 负载，你会发现 Prefill 所需算力占比极高（P:D 配比往往偏向 2:1 或 3:1）；而对 512 输入 + 2K 输出的推理思考（Reasoning）负载，Decode 成为绝对大头（P:D 反转成 1:3 甚至 1:5）！
 3. **常见踩坑点**：计算跨机 RDMA 吞吐时，不要直接用标称 `400 Gbps / 8 = 50 GB/s`，实际端到端小包/多层有效带宽通常按 75%–85%（约 $38 \sim 42\text{ GB/s}$）折算才贴近生产实测。
 
+### 进阶挑战（Stretch Challenges）
+
+- **`[S1]` 复现 vLLM V1 统一 `token_budget` 调度器**：用 60 行纯 Python 写出完全取消 Prefill/Decode 二分法的统一循环调度器（每条请求仅维护 `num_computed_tokens` 与 `num_tokens`），接入前缀命中长度 `hit_tokens` 并对比 FCFS vs 搭便车调度下的双 SLO Goodput。
+- **`[S2]` 绘制 8×H100 “Colocated Chunked vs PD 分离” 胜负边界热力图**：在二维网格 `(TTFT_SLO in [0.3s..3.0s], TPOT_SLO in [15ms..80ms])` 上用离散仿真搜索 8 卡最优 `N_P : N_D`，自动绘出两种架构的精确胜负分界线。
+- **`[S3]` Mooncake 过载早期拒绝（Early Rejection）仿真**：向固定容量的 PD 模拟集群注入 1.5× 超载泊松洪峰，对比“来者不拒（全部排队违约 Goodput 归零）”与“预测 TTFT 超 SLO 即刻早拒（保住 85%+ 有效 Goodput）”的巨大反差。
+
 ## 7. 过关自检题（含折叠参考要点）
 
-1. **为什么 Sarathi-Serve 称把正在 Decode 的请求“搭便车（Piggybacking）”塞进一个 Chunked Prefill 批次里，几乎不增加额外耗时？请从 Roofline 模型定量解释。**
+1. **`[L1]` 为什么 Sarathi-Serve 称把正在 Decode 的请求“搭便车（Piggybacking）”塞进一个 Chunked Prefill 批次里，几乎不增加额外耗时？请从 Roofline 模型定量解释。**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -412,7 +521,7 @@ $$
 
 </details>
 
-2. **Chunked Prefill 的核心代价是什么？为什么 `chunk_size` 设成 64 或 128 往往适得其反？**
+2. **`[L1]` Chunked Prefill 的核心代价是什么？为什么 `chunk_size` 设成 64 或 128 往往适得其反？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -421,7 +530,7 @@ $$
 
 </details>
 
-3. **既然 vLLM V1 已经默认开启 Chunked Prefill，什么情况下依然必须演进到 PD 分离（Disaggregation）？PD 分离引入了哪两大新工程难题？**
+3. **`[L2]` 既然 vLLM V1 已经默认开启 Chunked Prefill，什么情况下依然必须演进到 PD 分离（Disaggregation）？PD 分离引入了哪两大新工程难题？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -432,7 +541,7 @@ $$
 
 </details>
 
-4. **以 Llama-3-70B（80 层、8 个 KV Head、$d_{\text{head}}=128$、BF16）为例，处理一条 32K Prompt 在 PD 分离架构下跨 400Gbps IB（有效 40 GB/s）传输 KV 需要多久？有哪些工程手段可以把这部分暴露延迟压到 50 ms 以内？**
+4. **`[L2]` 以 Llama-3-70B（80 层、8 个 KV Head、$d_{\text{head}}=128$、BF16）为例，处理一条 32K Prompt 在 PD 分离架构下跨 400Gbps IB（有效 40 GB/s）传输 KV 需要多久？有哪些工程手段可以把这部分暴露延迟压到 50 ms 以内？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -440,5 +549,42 @@ $$
 - 32K（$32768$）Token 总 KV 体积：$32768 \times 320\text{ KB} = 10\text{ GB}$。
 - 若整包串行传输，耗时 $10\text{ GB} / 40\text{ GB/s} = \mathbf{250\text{ ms}}$。
 - 压到 $50\text{ ms}$ 以内的三大组合拳：① **逐层流水重叠（Layer-wise Streaming）**：算第 $l+1$ 层时后台 RDMA 传第 $l$ 层（单层仅 $128\text{ MB}$，耗时 $3.2\text{ ms}$），仅暴露最后一层；② **FP8 KV Cache 量化**：传输体积直接腰斩至 $5\text{ GB}$；③ **跨节点分布式 Prefix Cache（如 Mooncake）**：对共享系统提示词/多轮对话历史直接命中 Decode 端缓存，跳过重复传输。
+
+</details>
+
+5. **`[L2]` vLLM V1 为什么彻底移除了传统的“Prefill Step vs Decode Step”分支判断？SGLang PD 分离的非阻塞 Bootstrap 握手又是如何避免双端显存拷贝与死等的？**
+
+<details><summary>参考思路与定量要点</summary>
+
+- **vLLM V1 统一 `token_budget` 精髓**：每条请求只剩两个标量 `num_computed_tokens`（含前缀命中）与 `num_tokens`；每步先满足 `running` 队列（保障所有 Decode 拿到 1 个预算不饿死），剩余 `token_budget` 切给未完或新来的 Prefill，直接拼成同一个变长 Mixed Batch 送入统一 Attention 内核与 Piecewise CUDA Graph，代码极简且彻底消除模式切换抖动；
+- **SGLang 非阻塞 Bootstrap**：Router 同时把请求元数据下发给 P 与 D 实例；D 实例提前在自己显存分配好目标 Paged KV Block 并通过轻量 Bootstrap 把物理地址列表回传 P 实例；P 实例逐层算完后直接用 **单边 RDMA Write** 把数据零拷贝精准写入 D 实例显存页框，写完即触发轻量完成信号唤醒 D 实例开始 Decode，消除了双端临时中转缓冲与大包同步阻塞。
+
+</details>
+
+6. **`[L3]` 为什么 Mooncake（FAST 2025）在流量突增超过集群总容量时，要刻意执行“预测 TTFT 超标即刻早期拒绝（Early Rejection）”？这和传统 Web 网关的 FIFO 排队有什么本质不同？**
+
+<details><summary>参考思路与定量要点</summary>
+
+- 在传统 Web 短请求服务里，稍微排一下队可能还能扛过小峰值；但在有状态的大模型推理服务中，放任超载请求涌入队列会产生**雪崩式连锁反噬**：① 新请求在队列里空等 5 秒才轮到，**早就已经违约（TTFT > SLO）**，却依然要占用昂贵的 Prefill 算力把它算完，纯做无用功；② 这些已经违约的请求进池后还会进一步瓜分宝贵的 KV Cache，把原本健康的在途请求挤出触发 Preemption，最终导致 **100% 全员违约、Goodput 断崖归零**！
+- Mooncake 全局调度器 `Conductor` 在准入时实时预测新请求到达目标 P/D 池的排队+计算 TTFT，一旦确认无法满足 SLO 立刻返回快速失败（让客户端降级或重试备集群），把全部 GPU 算力和 KV 池死守给能按时达标的请求，从而在超载洪峰下依然保住接近满载的最高 Goodput！
+
+</details>
+
+7. **`[Staff]` 架构设计三连追问：你要为一家 AI 编程与知识库公司设计一套 64 张 80 GB H100（8 机 × 8 卡，400G IB 满配）的 Llama-3-70B-FP8 推理集群，同时承载两类截然不同的线上流量：① 代码仓库 RAG（平均 Input 16K，Output 300，40% 共享仓库前缀，SLO: TTFT $\le 1.2\text{ s}$, TPOT $\le 35\text{ ms}$）；② 深度思考 CoT 问答（平均 Input 1K，Output 3,500，SLO: TTFT $\le 0.8\text{ s}$, TPOT $\le 25\text{ ms}$）。请回答三连追问：**
+   - **追问 A（异构并行与 PD 池切分）**：70B-FP8（权重 ~70 GB）在 Prefill 池和 Decode 池分别应该用 `TP=2`、`TP=4` 还是 `TP=8`？为什么两个池子的最优 TP 大小并不相同？
+   - **追问 B（KV 传输 + 前缀复用架构）**：针对 40% 共享代码仓库前缀的 RAG 流量，如果每次随机把请求分发到不同 Prefill 节点再全量 RDMA 传 16K KV 给 Decode 节点会造成什么巨大浪费？如何结合全局 KVCache 池 + 逐层 NIXL/Mooncake 彻底消除？
+   - **追问 C（弹性潮汐调度与双 SLO 隔离）**：两类业务（RAG 长输入 vs CoT 长输出）的 TPOT 红线（35 ms vs 25 ms）和昼夜流量峰谷完全错位，如何设计弹性节点角色切换与准入隔离防止两类业务互相踩踏？
+
+<details><summary>Staff 级三连参考架构要点</summary>
+
+- **追问 A（P 池与 D 池的差异化 TP 选型）**：
+  - **Prefill 池选小 TP（如 `TP=2` 或 `TP=4`）**：70B-FP8 权重 70 GB，`TP=2` 每卡仅占 35 GB 权重、余 45 GB 轻松跑 16K–32K Prefill！Prefill 属于 Compute-bound，小 TP 减少每层 2 次 AllReduce 通信占比，把更多副本给 DP 换取最高整群 Prefill 总吞吐（同时 `TP=2` 算 16K Prompt 在 2×H100 FP8 上耗时仅 ~0.45 s，远优于 1.2 s SLO）；
+  - **Decode 池选更大 TP（如 `TP=4` 或 `TP=8`）**：CoT 业务要求极严的 `TPOT <= 25 ms` 且单条 4K+ 输出需扛高并发！`TP=8`（单机 8 卡 NVLink）将 70 GB 权重摊薄至每卡仅 **8.75 GB**，释放出高达 **~550 GB 的巨型 KV Cache 显存池**，同时汇聚 **26.8 TB/s 聚合 HBM 带宽**，在 100+ 高并发下依然能把 TPOT 死死压在 **15–22 ms**！这正是 DistServe 解耦 P/D 并行拓扑的核心威力。
+- **追问 B（全局 KVCache 池 + 前缀感知路由消冗余）**：
+  - 若随机路由，同一 16K 仓库前缀被多台 P 节点反复重算且反复经 RDMA 搬运；
+  - 方案：① 引入 **全局前缀感知路由（Prefix-Aware Router）** + 集群级 **DRAM/SSD 分布式 KVCache Pool（Mooncake/LMCache）**；② 共享 16K 仓库前缀算完 1 次即缓存于集群 KV 池，后续命中请求只需在 Prefill 侧算未命中的私有后缀（通常 < 1K），再通过 **NIXL / Mooncake 逐层 RDMA + FP8 KV（仅 160 KB/tok，16K 仅 2.5 GB）** 将缺失块增量同步至 Decode 节点，大幅削减 40%+ Prefill 算力与跨机网络带宽！
+- **追问 C（弹性池化 + 分级 SLO 隔离）**：
+  - **优先隔离不同 TPOT 红线**：为 `TPOT <= 25 ms` 的 CoT 流量与 `TPOT <= 35 ms` 的 RAG 流量在 Decode 池内划定独立子池或按严格并发/延迟预算分桶调度，避免 RAG 突发拉高 Decode Batch 砸穿 CoT 的 25 ms 红线；
+  - **潮汐弹性角色转换**：把 8 台 8 卡节点设为共享同权重镜像池，平时按 `3 机 Prefill (12×TP2 或 6×TP4) : 5 机 Decode (5×TP8)` 运行；调度器监控双池 `TTFT/TPOT` 队列水位与未来 5 分钟滑动趋势，当 P/D 负载严重失衡时，优雅排空闲置池的 1 台机器（Drain In-flight 请求），在 10 秒级无缝重新挂载为紧缺侧实例；极端瞬时洪峰叠加 **Early Rejection** 保护存量 Goodput 不崩盘。
 
 </details>

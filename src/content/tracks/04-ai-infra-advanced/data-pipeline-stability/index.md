@@ -50,6 +50,16 @@ print(f"算力 C={C:.1e} FLOPs -> Chinchilla 最优: N≈{N_opt/1e9:.1f}B 参数
   2. **Logit z-loss 与 QK-Norm**：稳住 BF16/FP8 大规模训练数值动态范围、压制 Loss Spike 的两大轻量级核心护栏；
   3. **推理感知过训（Inference-Optimal Over-training）**：打破 Chinchilla $D \approx 20N$ 教条，用更多训练数据换取线上小模型的十倍推理红利。
 
+### 0.4 初学者常见误区（Myth vs Reality）
+
+| 常见误区（Myth） | 工程真相（Reality） |
+| :--- | :--- |
+| **误区 1**：做 Sequence Packing 只要在两篇文档中间插一个 `<eos>` Token 拼起来就行，模型自己会学会隔断。 | 仅插 `<eos>` 不加**块对角因果掩码**仍会让文档 B 关注文档 A（跨文档污染），且不重置 `position_ids` 会让排在槽位尾部的短文档顶着 7000+ 的超长 RoPE 位置下标训练！同时还会错失 FlashAttention `varlen` 把计算量从 $O(L_{\max}^2)$ 砍至 $O(\sum \ell_k^2)$ 的数倍加速。 |
+| **误区 2**：加 Output z-loss 破坏了 Cross-Entropy 的平移不变性，会拉低模型的真实预测准确率。 | z-loss 权重极小（$\lambda_z \approx 10^{-4}$），在 $\log Z \approx 0$ 附近几乎零惩罚；它只会在 Logits 无约束飘向 $+50/+100$ 击穿 BF16 的 7-bit 尾数精度前把重心温柔拉回零点，反而大幅提升大规模训练收敛质量与学习率容忍度。 |
+| **误区 3**：Llama-3 8B 训了 15T Tokens（$D/N=1875$），说明 Chinchilla 的 $D \approx 20N$ Scaling Law 已经过时甚至被推翻了。 | Chinchilla 从未被推翻——它精确给出了**纯训练算力固定 $C=6ND$** 下的最优解；Llama-3/Qwen 优化的是**全生命周期算力 $6ND + 2ND_{\text{infer}}$**，在海量线上推理的摊薄下，刻意过训小模型才是最优解。 |
+| **误区 4**：线上训练检测到 Loss Spike 后，只要继续用普通滑动平均（EMA）平滑曲线，过几步自然就会恢复。 | 如果把突发 `loss = 80.0` 或 `NaN` 混进 EMA 均值/方差更新，瞬间就会污染检测基线导致后续连续发散全部漏报；真正工业级监控必须严格隔离异常步，对单步毛刺执行 Skip-Step，对连续发散自动回滚检查点并跳过坏数据窗口。 |
+| **误区 5**：训练集内部已经用 MinHash LSH 去重干净了，所以拿公开题库或线上工单评测的分数一定真实可靠。 | 内部去重挡不住**训练-评测跨集泄露（Contamination）**！同一工单的原始聊天与改写摘要、或评测基准被网页爬虫混入预训练语料，都会导致测试集分数虚高；必须按实体 ID/工单隔离划分，并用精确摘要 + n-gram 近似去污染核验且分别报告全量与去污染子集得分。 |
+
 ## 1. 为什么必须解决它？（第一性原理与真实痛点）
 
 把一次真实的万亿 Token 预训练拆开来看，你会发现计算之外的四大隐形黑洞：
@@ -149,6 +159,72 @@ $$
 | **Llama-3 8B (2024)** | 8B | 15T | **$1875\times$** | 极致推理感知过训（小模型扛大并发） |
 | **DeepSeek-V3 (2024)** | 37B (总 671B) | 14.8T | **$400\times$** (按活跃参数) | MoE 稀疏低推理开销 + 万亿级充分过训 |
 
+### 2.5 端到端手算案例（Worked Numerical Walkthrough）
+
+让我们把预训练管线中三大核心环节——**MinHash 去重**、**Sequence Packing 注意力算力节省** 与 **Chinchilla vs 推理过训盈亏平衡点**——全部用真实数字算穿：
+
+1. **手算一：FineWeb 级 MinHash LSH 碰撞曲线（$b=14$ 波段 × $r=8$ 行 = 112 签名）**
+   - 跃迁阈值：$t \approx (1/b)^{1/r} = (1/14)^{1/8} \approx \mathbf{0.719}$；
+   - 两篇无关网页（Jaccard $s = 0.30$）：$P = 1 - (1 - 0.30^8)^{14} = 1 - (1 - 6.56\times 10^{-5})^{14} \approx \mathbf{0.092\%}$（几乎零误杀！）；
+   - 两篇高相似模板/镜像页（Jaccard $s = 0.85$）：$P = 1 - (1 - 0.85^8)^{14} = 1 - (1 - 0.2725)^{14} \approx \mathbf{98.8\%}$（高召回精准捕获！）。
+
+2. **手算二：8 篇 1,024-Token 文档装进 $L_{\max}=8192$ 槽位的三种做法对比**
+   - **做法 A（朴素 Padding，8 条独立槽位各补 7,168 个零）**：有效 Token 利用率仅 **$12.5\%$**；GEMM 多算 $8\times$ 无用功；Attention 成对交互总数 = $8 \times 8192^2 = \mathbf{536.9\text{M}}$；
+   - **做法 B（粗暴拼接不加块对角掩码，1 条 8K 槽位）**：有效利用率 100%，但产生大量跨文档脏注意力，且 Attention 交互数 = $1 \times 8192^2 = \mathbf{67.1\text{M}}$；
+   - **做法 C（Sequence Packing + `cu_seqlens` 块对角因果掩码 + RoPE 重置）**：有效利用率 **100%**、零跨文档泄露，且 Attention 交互数仅 $8 \times 1024^2 = \mathbf{8.39\text{M}}$——相比做法 B 再省 **$8\times$ 注意力算力**，相比做法 A 狂省 **$64\times$ 注意力算力**！
+
+3. **手算三：Chinchilla 最优 70B vs 推理过训 14B 的商业盈亏平衡线**
+   - 假设目标验证集 Loss 锁定在 Chinchilla 70B 水平（$N_1=70\text{B}, D_1=1.4\text{T}$）：
+     - **方案 1（70B Chinchilla）**：训练算力 $C_{\text{train},1} = 6 \times 70\text{B} \times 1.4\text{T} = \mathbf{5.88 \times 10^{23}\text{ FLOPs}}$；每服务 $1\text{T}$ 线上推理 Token 耗算力 $2 \times 70\text{B} \times 1\text{T} = \mathbf{1.40 \times 10^{23}\text{ FLOPs}}$；
+     - **方案 2（14B 过训模型，$D_2=9.5\text{T}$ 达到同等 Loss）**：训练算力 $C_{\text{train},2} = 6 \times 14\text{B} \times 9.5\text{T} = \mathbf{7.98 \times 10^{23}\text{ FLOPs}}$（训练多花 **35.7%** 算力！）；但每服务 $1\text{T}$ 线上推理 Token 仅耗 $2 \times 14\text{B} \times 1\text{T} = \mathbf{0.28 \times 10^{23}\text{ FLOPs}}$（单 Token 推理成本暴降 **$5\times$**！）；
+   - **求全生命周期盈亏平衡推理量 $D_{\text{infer}}^*$**：
+
+     $$
+     5.88 + 1.40 \cdot D_{\text{infer}}^* = 7.98 + 0.28 \cdot D_{\text{infer}}^* \;\Longrightarrow\; D_{\text{infer}}^* = \frac{2.10}{1.12} \approx \mathbf{1.875\text{T Tokens}}
+     $$
+
+   - 对一个日均消耗 100B 推理 Token 的上线模型来说，**仅仅上线 19 天就能彻底回本**，随后整年省下近 **80% 的推理 GPU 集群账单**！
+
+### 2.6 数据管线、稳定性护栏与规模规划决策树及权衡矩阵
+
+```mermaid
+flowchart TD
+    START["大规模预训练开机前设计"] --> Q1{"语料准备阶段: 文本长度偏态且含大量网页模板?"}
+    Q1 -->|"是"| PIPE["datatrove 四阶段 MinHash LSH 去重<br/>+ Best-Fit Packing + cu_seqlens 块对角掩码 + RoPE 重置"]
+    PIPE --> Q2{"训练数值护栏: 模型 >= 7B 或使用 FP8/大 Batch?"}
+    Q2 -->|"是"| STAB["必配 QK-Norm + Output z-loss (1e-4)<br/>+ 因果隔离 EWMA Spike 熔断 + 确定性断点 DataLoader"]
+    Q2 -->|"小模型实验 (<1B)"| BASE["标准 Pre-RMSNorm + GradClip 1.0 + 监控 GradNorm/MaxLogit"]
+    STAB --> Q3{"模型上线生命周期推理量 D_infer 是否远大于 20N?"}
+    BASE --> Q3
+    Q3 -->|"是 (开源基座 / 高并发 API)"| OVER["推理感知过训 (100N - 1500N) + WSD 学习率调度<br/>随时支持中途 Cool-down 产出多版本"]
+    Q3 -->|"否 (一次性科研探索 / 固定算力刷榜)"| CHIN["Chinchilla 算力最优配比 (D ≈ 20N)<br/>先用小模型 IsoFLOPs + muP 锁定最优超参"]
+```
+
+| 稳定性 / 调度组件 | 额外算力开销 | 解决的核心隐患 | 典型参数配置 | 工程注意事项 |
+| :--- | :---: | :--- | :--- | :--- |
+| **QK-Norm** | $< 0.5\%$ | Attention Logit 发散与 Softmax 熵塌缩 | Head-dim RMSNorm | 几乎零代价，现代 7B+ 模型标配（Gemma-2/Qwen3） |
+| **Output z-loss** | $< 0.1\%$ | BF16 输出层 $\log Z$ 高海拔精度漂移 | $\lambda_z = 10^{-4}$ | 仅惩罚 $(\log \sum e^{z_v})^2$，不伤收敛精度 |
+| **Logit Soft-Capping** | $\sim 1\%\text{–}2\%$ | 极端尖峰引爆指数梯度 | Attn $c=50$, Head $c=30$ | 需 FlashInfer/FA 自定义 Variant 融合避免额外 HBM 读 |
+| **WSD 调度** | $0\%$ | Cosine 锁死总步数无法中途加料续训 | 85% Stable + 15% Decay | 冷却期可混入高质量数学/代码数据大幅抬升最终指标 |
+| **因果 EWMA Spike 检测** | $0\%$ | 坏数据批次引发 Loss/GradNorm 发散 | 阈值 $\mu + 4\sigma$ | **严禁异常步回写均值/方差**，连续报警自动回滚跳批 |
+
+### 2.7 生产级排障实录（Production War Stories & Debugging Playbook）
+
+#### 事故一：Sequence Packing 上线后吞吐狂涨 3.4×，但长上下文检索评测（NIAH）离奇暴跌 28%！
+- **现场症状**：团队将 7B 预训练从 Padding 升级为 Best-Fit Packing + FlashAttention `cu_seqlens`，Token 利用率从 29% 飙到 98.6%，单步速度飞涨，Training Loss 看起来也正常下降；直到中期评测才发现 4K–8K 长程大海捞针（Needle-in-a-Haystack）断崖下跌 28%。
+- **排查根因**：核对数据加载器与 RoPE 模块发现——他们正确传了 `cu_seqlens` 给 FlashAttention 做好了跨文档掩码隔离，却**忘了重置每篇拼接文档的 `position_ids`**！代码直接传入全局 `torch.arange(8192)`，导致大量 500-Token 短文获得了 `[6000..6500]` 的虚假高位 RoPE 旋转角，严重扭曲了长距离相对位置的注意力衰减模式。
+- **根治方案**：① 在 Packing 构建器中同步产出分段归零的 `position_ids`（`[0..len(d0)-1, 0..len(d1)-1, ...]`）并传入 `flash_attn_varlen_func` 与 RoPE；② 在单元测试中加入不变量断言：**单篇文档独立前向的输出与它被塞在 8K 槽位末尾的输出，最大绝对误差必须 `< 1e-4`**！
+
+#### 事故二：32B 预训练在第 24,100 步突发 Loss Spike，自动监控却全程静默，白烧 400 步价值 \$180K 算力！
+- **现场症状**：千卡集群半夜在第 24,100 步遭遇一个含异常重复二进制乱码的分片，Loss 从 `1.82` 飙升至 `11.4` 随后跌回 `2.95` 再也降不回 `1.82`；值班监控器竟只在 24,100 步闪了一下提示，之后 400 步全程“绿色健康”。
+- **排查根因**：打开监控脚本发现致命 Bug——检测逻辑写了 `is_spike = loss > ema + 4 * std` 之后，**无条件执行了 `ema = 0.9 * ema + 0.1 * loss` 与方差更新**！第 24,100 步的 `11.4` 直接把 `ema` 拉高到 `2.78`、`std` 炸大到 `2.8`，致使后面一直停在 `2.95` 的永久性模型损伤完美落进“正常区间”。
+- **根治方案**：① 严格落实**因果隔离统计**：只要判定为 Spike 或 `NaN/Inf`，绝不更新健康基线 `(ema, var)`；② 接入 `torchtitan` 式确定性可回滚 DataLoader，一旦连续 3 步触发 Spike 或 `grad_norm > 10 * ema_grad`，自动回滚到前一个健康 Checkpoint 并跳过触发前 100 步的脏分片范围。
+
+#### 事故三：内部客服模型自测正确率飙到 91%，灰度上线后真实用户满意率却只有 62%！
+- **现场症状**：团队先对 500 万条历史工单做了 MinHash LSH 去重，再按消息粒度随机 95/5 切分训练集与验证集，训完后验证集一举拿下 91% 高分，结果全量灰度口碑崩盘。
+- **排查根因**：按消息粒度切分让**同一通客诉工单的多轮对话和坐席改写摘要**同时落进了训练集与测试集！虽然表面文字略有差异逃过了精确哈希，但核心答案早已被模型死记硬背。
+- **根治方案**：① 强制按<strong>业务实体/原始工单 ID（Group Split）</strong>与<strong>时间切分（Temporal Split）</strong>构造绝对隔离的冻结测试集；② 引入上游 `lm-evaluation-harness` 级 n-gram 跨集去污染审计，验收报告强制双栏并列披露“全量得分”与“严格去污染子集得分”。
+
 ## 3. 工程实战与最小可运行代码
 
 下面这段纯 CPU PyTorch 脚本将验证两个最容易在生产中踩坑的关键不变量：① **块对角因果掩码**确保修改文档 A 丝毫不影响文档 B 的注意力输出（绝对误差为 `0.0`）；② **Output z-loss** 在不改变预测概率的前提下，把高海拔漂移的 Logits 稳稳拉回零点附近：
@@ -195,9 +271,43 @@ if __name__ == "__main__":
     print(f"漂移前 mean(log Z)={log_z.mean().item():.2f} | CE={ce.item():.3f} | z_loss={z_loss.item():.4f} | 梯度均值={logits.grad.mean().item():.6f} (>0 拉低漂移!)")
 ```
 
+### 把考试题和训练资料分开
+
+MinHash 能筛出疑似重复文档。即使训练集内部已经去重，同一工单的聊天记录和改写摘要仍可能分别进入训练集和测试集。先为每份记录保存来源、原始工单号、内容摘要值和清洗规则版本，按工单而非按消息划分集合。切片和改写继承原工单的集合。冻结一份评测清单，随后新收的线上难例可以进入下一轮训练。
+
+**练习。** 工单 A 的两条记录是「钱已经扣了但订单没付」和「扣款成功、订单仍未支付」；工单 B 是另一位用户的相似故障。若 A 的原文在训练集而其摘要在测试集，先把 A 的两条归入同一集合。B 与 A 有相似措辞，但可能是独立事件，需保留来源并复核，不能只看相似度就删除。对跨集的完整内容摘要值做精确匹配，再抽查近似匹配的误报及漏报。
+
+假设十道题答对八道，其中三道与训练工单重合且全答对。全量成绩是 8/10，剩余题是 5/7，报告时保留两个分母。这个差值提示分数对样本重合敏感；是否背过某个答案还需更多证据。把训练清单、评测清单和处理代码版本一起保存，换模型时复用同一组独立题。[评测去污染的上游做法](https://github.com/EleutherAI/lm-evaluation-harness/blob/main/docs/decontamination.md)
+
+**预期定量输出对照表（`packing_mask_and_zloss_demo.py` 与 8K 预训练管线基线）**：
+
+| 验证维度 | 基准 / 错误做法 | 工程正确做法 | 预期定量观测值 |
+| :--- | :--- | :--- | :--- |
+| **跨文档注意力泄露** | 直接拼接不加块对角掩码 | `doc_ids` 块对角因果掩码 | 篡改 Doc 0 后 Doc 1 输出漂移从 `> 1.5` 降至严格 **`0.00e+00`** |
+| **Best-Fit Packing 利用率** | 独立 Padding 到 `L_max=1024` | BFD 拼箱 + `cu_seqlens` | 有效 Token 利用率从 **`30.0%`** 跃升至 **`80%–98.5%`**，速度提 **$2.6\times\text{–}3.5\times$** |
+| **Output z-loss 拉回力** | 仅用标准 CE（Logits 偏置 `+25`） | `CE + 1e-4 * (log Z)^2` | `CE` 几乎不变，`logits.grad.mean() > 0` 持续产生温和负向拉回梯度 |
+| **因果 Spike 检测隔离** | 异常步混入 EMA 更新 | 仅健康步更新 `(mu, sigma)` | 突发 `80.0` 或 `NaN` 后基线纹丝不动，连续发散 100% 持续报警 |
+
+**预训练数据管线与稳定性上线前 8 项工程检查清单**：
+1. 语料清洗流水线必须固化版本号与分片哈希清单，确保 MinHash LSH 去重后按工单/来源做好训练-评测集严格去污染；
+2. 对 Sequence Packing 写死端到端不变式单测：**单篇文档独立运行 vs 塞入拼箱槽位末尾，输出与梯度误差均 `< 1e-4`**（同时检验块对角掩码与 RoPE `position_ids` 重置）；
+3. 核对 Padding Token（`doc_ids == -1`）在损失函数里严格设置 `ignore_index=-100` 且在全遮罩注意力行不触发 `(-inf)-(-inf)=NaN`；
+4. 7B+ 模型或 FP8 训练默认开启 **QK-Norm** 与 **Output z-loss ($\lambda_z \approx 10^{-4}$)**，并在监控面板记录每层 `max_attention_logit` 与 `mean(log Z)`；
+5. 线上 Loss Spike 监控器严格执行“先因果判定、仅健康步更新统计量”，并配通自动 Skip-Step / 回滚跳过坏分片的恢复链路；
+6. 采用确定性可断点续读的分布式 DataLoader（如 `torchtitan` stateful dataloader），演练节点宕机重启后 **0 重复、0 跳读样本**；
+7. 启用 **WSD（Warmup-Stable-Decay）** 学习率调度以保留随时扩数据续训与多档冷却切分能力，避免 Cosine 锁死总步数；
+8. 开机前先用小代理模型跑 **IsoFLOPs + $\mu$P** 验证缩放斜率，再结合业务预期推理量 $D_{\text{infer}}$ 核算 $6ND + 2ND_{\text{infer}}$ 锁定最终 $(N, D)$。
+
 ## 4. 融通精讲：开源书 × 公开课 × 标杆源码 × 论文合流
 
-### 4.1 标杆源码与公开课深度拆解
+### 4.1 多源知识融通（统一视角与关键洞察）
+
+将 **`huggingface/datatrove`**（万亿级 FineWeb 清洗引擎）、**`stanford-cs336/assignment3-scaling`**（IsoFLOPs 与 $\mu$P 算力规划实战）、**`pytorch/torchtitan`**（原生确定性续读与 FlexAttention 块对角掩码）以及 **Chinchilla / Wortsman / Sardana** 三大奠基论文合流，可以提炼出大规模预训练的**三条第一性原理定律**：
+1. **有效信息密度决定算力天花板（Data Quality & Packing Law）**：算力固定时，去重过滤决定“每 Token 的有效信息熵”，Sequence Packing + `cu_seqlens` + RoPE 重置决定“物理 FLOPs 中有多少比例花在真实有效 Token 上而非 Padding 空气上”——两者叠加往往带来比底层算子微调更大数量级的端到端收益；
+2. **动态范围失控是万卡稳定性总根源（Numerical Stability Law）**：无论是 Attention 熵塌缩（靠 **QK-Norm** 稳住）还是词表 Logit 高海拔漂移（靠 **z-loss** 拉回），本质都是在 BF16/FP8 低尾数位硬件上把激活与梯度死锁在高精度安全区，再配合因果隔离监控与 WSD 退火兜底；
+3. **Scaling Law 永远服从全生命周期目标函数（Lifecycle Economics Law）**：纯训练预算 $6ND$ 导出 Chinchilla $20N$ 基准，加上推理算力 $2ND_{\text{infer}}$ 导出百倍过训小模型路线，而在开机前用 $<1\%$ 算力跑 IsoFLOPs 小模型外推则是避免千万美元盲赌的唯一科学护栏。
+
+### 4.2 标杆源码与公开课深度拆解
 
 1. **`huggingface/datatrove`（工业级万亿 Token 数据清洗框架，FineWeb 幕后引擎）**：
    - **核心路径**：`src/datatrove/pipeline/dedup/minhash.py`（四阶段分布式 MinHash：`MinhashDedupSignature` $\to$ `MinhashDedupBuckets` $\to$ `MinhashDedupCluster` $\to$ `MinhashDedupFilter`）、`src/datatrove/pipeline/filters/`（Gopher/C4/FineWeb 质量过滤器）与 `src/datatrove/pipeline/tokens/tokenizer.py`（流式直接产出定长 `.ds` 二进制分片供训练器零开销 `mmap` 读取）。
@@ -208,29 +318,37 @@ if __name__ == "__main__":
 
 3. **`pytorch/torchtitan`（PyTorch 原生大规模预训练参考实现）**：
    - **核心路径**：`torchtitan/components/dataloader.py`（基于 `torchdata` 的可中断精确断点恢复流式加载器，确保故障重启后 **0 重复样本、0 跳读样本**）、`torchtitan/models/llama3/`（集成 `FlexAttention` 块对角文档掩码 + 可选 `QK-Norm` + 分布式 `grad_norm` 监控与 `loss` 聚合）。
+   - **工程取舍**：用 `FlexAttention` 把 `doc_ids[q] == doc_ids[kv] & q >= kv` 编译成零稠密掩码的融合块稀疏内核，免除了维护多套手写 CUDA 变长接口的负担，并原生兼容 `torch.compile` 与 FSDP2。
 
-### 4.2 核心论文精要与溯源速查
+### 4.3 核心论文精要与复现桥梁
 
-- ***Training Compute-Optimal Large Language Models* (Hoffmann et al., NeurIPS 2022, Chinchilla)**：推翻 Kaplan 等人“参数量增速远快于数据量”的早期结论，通过三种独立拟合路径（固定模型、IsoFLOPs、联合参数曲面）确立了 $N_{\text{opt}} \propto C^{0.45},\; D_{\text{opt}} \propto C^{0.55}$（$D \approx 20N$）的黄金基准。
+- ***Training Compute-Optimal Large Language Models* (Hoffmann et al., NeurIPS 2022, Chinchilla)**：推翻 Kaplan 等人“参数量增速远快于数据量”的早期结论，通过三种独立拟合路径（固定模型、IsoFLOPs、联合参数曲面）确立了 $N_{\text{opt}} \propto C^{0.5},\; D_{\text{opt}} \propto C^{0.5}$（$D \approx 20N$）的黄金基准（经 Epoch AI 2024 无舍入复现参数校正后精确吻合）。
 - ***Small-scale Proxies for Large-scale Transformer Training Instabilities* (Wortsman et al., ICLR 2024)**：系统揭示了学习率敏感度与 **Attention Logit 增长 / Output Logit 漂移** 在小模型即可复现的早期信号，定量证实 **QK-Norm + z-loss** 联合使用可让模型容忍高 $2\times\text{–}4\times$ 的学习率且彻底抚平 Loss Spike。
 - ***Beyond Chinchilla-Optimal: Accounting for Inference in Language Model Scaling Laws* (Sardana et al., ICML 2024)**：首次将上线推理总需求 $D_{\text{infer}}$ 显式纳入全生命周期算力约束 $C_{\text{total}} = 6ND + 2ND_{\text{infer}}$，严格从数学上解释了 Llama-3 / Gemma / Qwen 为何选择百倍级过训小模型。
+- ***MiniCPM / OLMo-2 WSD 实践（Hu et al., COLM 2024 / AI2 2025）***：证实 **Warmup-Stable-Decay（WSD）** 在保持平台期持续训练的同时，只需在最后 10% 冷却期混入高质数据退火即可追平甚至反超 Cosine 调度，使“单次大训练衍生多档检查点 + 随时追加语料续训”成为 2025–2026 大模型预训练默认范式。
+- **单卡本地复现桥梁**：在单张消费级 GPU 上用 30M/60M 迷你 GPT 即可完整复现两项论文级核心实验：① 固定 $C \in \{10^{16}, 3\times 10^{16}, 10^{17}\}$ FLOPs 画出 3 条 IsoFLOPs 抛物线并拟合 $N^*(C)$ 斜率；② 故意将学习率拉高到临界边缘，对比“裸 Pre-LN”vs“QK-Norm + z-loss”的 Loss Spike 频次与 $\log Z$ 漂移轨迹。
+
+### 4.4 融通溯源速查
 
 | 类型 | 来源 | 已融通的核心要点 | 按需深挖入口 |
 | :--- | :--- | :--- | :--- |
 | 标杆源码 | `huggingface/datatrove` | 分布式四阶段 MinHash LSH 去重、启发式过滤与预分词分片落地 | [GitHub: huggingface/datatrove](https://github.com/huggingface/datatrove) |
 | 公开课实战 | `stanford-cs336/assignment3-scaling` | IsoFLOPs 等算力包络线拟合、Scaling 指数外推与算力预算规划 | [GitHub: stanford-cs336/assignment3-scaling](https://github.com/stanford-cs336/assignment3-scaling) |
 | 标杆源码 | `pytorch/torchtitan` | 确定性断点续读 DataLoader、FlexAttention 块对角掩码与稳定性指标监控 | [GitHub: pytorch/torchtitan](https://github.com/pytorch/torchtitan) |
-| 核心论文 | **Chinchilla** (2022) · **Wortsman et al.** (ICLR 2024) · **Beyond Chinchilla** (ICML 2024) | $C=6ND$ 闭式最优解、QK-Norm+z-loss 稳定性规律、推理感知过训模型 | [arXiv:2203.15556](https://arxiv.org/abs/2203.15556) · [arXiv:2309.14322](https://arxiv.org/abs/2309.14322) · [arXiv:2401.00448](https://arxiv.org/abs/2401.00448) |
+| 核心论文 | **Chinchilla** (2022) · **Wortsman et al.** (ICLR 2024) · **Beyond Chinchilla** (ICML 2024) | $C=6ND$ 闭式最优解、QK-Norm+z-loss 稳定性规律、推理感知过训模型与 WSD 调度 | [arXiv:2203.15556](https://arxiv.org/abs/2203.15556) · [arXiv:2309.14322](https://arxiv.org/abs/2309.14322) · [arXiv:2401.00448](https://arxiv.org/abs/2401.00448) |
 | 跨节点衔接 | 上下游关联专题 | 从零训练闭环、下一代 Blackwell FP4 稳定性挑战与万卡集群故障容错恢复 | [mini-llm-train-gen](/notes/00b-llm-from-scratch/mini-llm-train-gen/) · [blackwell-cute-fp4](/notes/04-ai-infra-advanced/blackwell-cute-fp4/) · [cluster-net-fault-k8s](/notes/04-ai-infra-advanced/cluster-net-fault-k8s/) |
 
 ## 5. 知识掌握清单
-- [ ] 能用 $P(\text{match}) = 1 - (1 - s^r)^b$ 计算 MinHash LSH 的模糊去重碰撞概率与跃迁阈值
-- [ ] 能实现 Best-Fit Sequence Packing，定量对比 Padding 与 Packing 的有效 Token 利用率及注意力 $O(\sum \ell_k^2)$ 加速比
-- [ ] 能写出跨文档块对角因果掩码规则，并说明为何必须同步对每个打包文档重置 RoPE `position_ids`
-- [ ] 能推导 Output z-loss $\lambda_z (\log \sum_v e^{z_v})^2$ 如何解决 BF16 Logits 高海拔漂移，以及 QK-Norm 为何能阻止注意力熵塌缩
-- [ ] 能实现因果隔离的 EWMA Loss Spike 检测器（不让异常步污染基线均值与方差）
-- [ ] 能推导 Chinchilla 在 $C = 6ND$ 约束下的最优闭式解 $N_{\text{opt}}, D_{\text{opt}}$ 与 $D \approx 20N$ 的来源
-- [ ] 能结合全生命周期成本 $6ND + 2ND_{\text{infer}}$ 解释现代模型为何刻意采用 Inference-Optimal Over-training
+- [ ] `[L1]` 能解释朴素 Padding、粗暴拼接与 Sequence Packing + 块对角掩码三者在算力利用率与语义隔离上的本质区别
+- [ ] `[L1]` 能说出 QK-Norm、Output z-loss 与梯度裁剪各自针对的数值失效环节
+- [ ] `[L1]` 能说清 Chinchilla $D \approx 20N$ 与 Llama-3 百倍过训并不矛盾，本质在于优化目标函数是否包含推理成本 $2ND_{\text{infer}}$
+- [ ] `[L2]` 能用 $P(\text{match}) = 1 - (1 - s^r)^b$ 计算 MinHash LSH 的模糊去重碰撞概率与跃迁阈值 $t \approx (1/b)^{1/r}$
+- [ ] `[L2]` 能实现 Best-Fit Sequence Packing、跨文档块对角因果掩码与文档级 RoPE `position_ids` 重置，并核算 $O(\sum \ell_k^2)$ 注意力加速比
+- [ ] `[L2]` 能推导 Output z-loss $\lambda_z (\log \sum_v e^{z_v})^2$ 如何解决 BF16 Logits 高海拔漂移，以及全遮罩 Padding 行的 `NaN` 防护
+- [ ] `[L2]` 能实现因果隔离的 EWMA Loss Spike 检测器（绝不让异常步污染基线均值与方差）并设计分级自动回滚策略
+- [ ] `[L3]` 能从 $L(N,D)=E+A/N^\alpha+B/D^\beta$ 与 $C=6ND$ 独立推导拉格朗日闭式最优解，并解释原论文参数截断坑点与 Epoch AI 校正
+- [ ] `[L3]` 能基于全生命周期成本公式 $6ND + 2ND_{\text{infer}}$ 算出小模型过训相对 Chinchilla 基线的盈亏平衡推理量 $D_{\text{infer}}^*$
+- [ ] `[L3]` 能设计端到端防数据泄露（工单/时间分组切分 + 去污染双分母报告）与 WSD + IsoFLOPs/$\mu$P 大模型开机规划方案
 
 ## 6. 红灯驱动动手 Kata
 > **TDD Kata 快速入口**：
@@ -240,9 +358,25 @@ if __name__ == "__main__":
 > 4. 故障注入演练：`python scripts/run-labs.py --node data-pipeline-stability --mode bugs`（亲手触发无块对角掩码导致的跨文档注意力泄露，以及异常步污染滑动均值导致的漏检事故）
 > 5. 核对参考答案：`python scripts/run-labs.py --node data-pipeline-stability --mode solution`
 
+### Kata 输入/输出验证契约
+
+| 目标函数 | 核心输入 | 必须通过的关键不变量 |
+| :--- | :--- | :--- |
+| `pack_sequences_best_fit` | 变长文档长度列表 + `max_len` | 按 BFD 装入最少槽位，每槽总长 $\le L_{\max}$，同步给出有效利用率 $\eta$ |
+| `build_block_diagonal_causal_mask` | `doc_ids`（含 `-1` Padding） | 精确满足 $j \le i \land \text{doc}[i] = \text{doc}[j] \land \text{doc}[i] \ge 0$，保证零跨文档泄露 |
+| `compute_ce_with_z_loss` | `logits`, `targets`, `z_loss_weight` | 正确计算 CE + $\lambda_z \cdot \text{mean}((\log\sum e^z)^2)$，并在高位偏移下返回正向恢复梯度 |
+| `detect_loss_spikes` | 训练损失序列 + 阈值系数 $k$ | 严格因果判定：异常步与 `NaN/Inf` 绝不污染后续滑动均值与方差 |
+| `plan_chinchilla_compute` | 算力预算 $C$（及可选 $D_{\text{infer}}$） | 用精确复现常数算出 $(N_{\text{opt}}, D_{\text{opt}})$ 满足 $D/N \approx 18\text{–}20$ 且 $6ND = C$ |
+
+### 进阶挑战（Stretch Challenges）
+
+- **`[S1]` 手写完整 MinHash LSH 近似去重器**：用 5-gram Shingles + $b=14, r=8$ 对 10,000 条含人工改写重复的文本跑去重，实测不同 Jaccard 相似度区间的召回率曲线是否精确贴合 $1 - (1 - s^r)^b$。
+- **`[S2]` FlexAttention / `cu_seqlens` 拼箱等价性验证**：用 PyTorch `torch.nn.attention.flex_attention` 写出 `doc_id` 块对角 `score_mod/mask_mod` + 分段归零 RoPE `position_ids`，严格验证 4 篇变长文档拼箱后的前向输出与梯度和各自独立前向误差 $< 10^{-4}$。
+- **`[S3]` 全生命周期过训优化器**：基于 Epoch AI 拟合常数写一个数值优化脚本，给定目标验证集 Loss $L_{\text{target}}$ 与未来 1 年预期线上推理量 $D_{\text{infer}}$，自动绘出总成本 $C_{\text{total}}(N)$ 的 U 型曲线并标出最优过训倍比 $D/N$。
+
 ## 7. 过关自检题（含折叠参考要点）
 
-1. **在 Sequence Packing 中，如果忘记构建块对角因果掩码或忘记重置 `position_ids`，分别会导致什么具体问题？**
+1. **`[L1]` 在 Sequence Packing 中，如果忘记构建块对角因果掩码或忘记重置 `position_ids`，分别会导致什么具体问题？**
 
 <details><summary>参考思路与关键要点</summary>
 
@@ -251,7 +385,7 @@ if __name__ == "__main__":
 
 </details>
 
-2. **Cross-Entropy 损失本身对 Logits 加任意常数（$z_v \leftarrow z_v + c$）完全不变，那为什么在大规模 BF16 训练中还要额外加一个看起来“破坏平移不变性”的 z-loss？**
+2. **`[L1]` Cross-Entropy 损失本身对 Logits 加任意常数（$z_v \leftarrow z_v + c$）完全不变，那为什么在大规模 BF16 训练中还要额外加一个看起来“破坏平移不变性”的 z-loss？**
 
 <details><summary>参考思路与关键要点</summary>
 
@@ -260,7 +394,7 @@ if __name__ == "__main__":
 
 </details>
 
-3. **为什么 Chinchilla 论文给出 $D \approx 20N$ 的“算力最优法则”，而 Llama-3 8B 却喂了足足 15T Tokens（$D/N \approx 1875$），这不是违背了 Scaling Law 吗？**
+3. **`[L2]` 为什么 Chinchilla 论文给出 $D \approx 20N$ 的“算力最优法则”，而 Llama-3 8B 却喂了足足 15T Tokens（$D/N \approx 1875$），这不是违背了 Scaling Law 吗？**
 
 <details><summary>参考思路与关键要点</summary>
 
@@ -269,11 +403,51 @@ if __name__ == "__main__":
 
 </details>
 
-4. **在线训练监控器检测 Loss Spike 时，为什么要严格把异常步隔离在滑动均值/方差更新之外？遇到持续性 Loss Spike 工程上应如何自动处置？**
+4. **`[L2]` 在线训练监控器检测 Loss Spike 时，为什么要严格把异常步隔离在滑动均值/方差更新之外？遇到持续性 Loss Spike 工程上应如何自动处置？**
 
 <details><summary>参考思路与关键要点</summary>
 
 - **防基线污染**：如果异常高 Loss（甚至 `NaN`）进入 EWMA 更新，会瞬间拉高均值、撑大标准差 $\sigma$（或直接让统计量变成 `NaN`），导致后续连续发散步低于 $\mu + k\sigma$ 而被漏报；
 - **分级自动处置**：① 偶发单步尖峰（梯度范数飙高或 NaN）：通过 GradScaler / 动态梯度裁剪或 **Skip-Step** 跳过本步参数更新并记录脏数据分片 ID；② 连续多步 Spike 或 Loss 回不来：自动回滚至前一个健康 Checkpoint，跳过触发尖峰前 100–200 步的数据区间（PaLM / Llama-3 经验表明多数 Spike 由特定坏数据与权重状态共振触发），必要时微降学习率继续训练。
+
+</details>
+
+5. **`[L2]` MinHash LSH 去重公式为 $P(\text{candidate} \mid s) = 1 - (1 - s^r)^b$。假设签名总长度固定为 $b \times r = 128$，把方案从 $(b=16, r=8)$ 改成 $(b=8, r=16)$，去重行为会发生什么变化？**
+
+<details><summary>参考思路与关键要点</summary>
+
+- 跃迁阈值 $t \approx (1/b)^{1/r}$：
+  - $(b=16, r=8)$：$t \approx (1/16)^{1/8} \approx \mathbf{0.707}$（更宽松的去重门槛，连相似度 ~0.75 的轻度改写页都会被聚拢过滤，去重更激进、误杀风险略升）；
+  - $(b=8, r=16)$：$t \approx (1/8)^{1/16} \approx \mathbf{0.878}$（更严格的去重门槛，几乎只抓高度一致的镜像页，误杀率骤降但会漏掉大量 0.75–0.85 的近似模板重复）；
+- 工程中 FineWeb/Dolma 常选 $t \in [0.70, 0.80]$（如 $b=14, r=8$），并在聚类后保留每簇代表文档与来源追溯元数据。
+
+</details>
+
+6. **`[L3]` 为什么 2024–2026 年主流大模型预训练（DeepSeek-V3 / OLMo-2 / MiniCPM）纷纷用 WSD（Warmup-Stable-Decay）取代传统的 Cosine 学习率调度？它如何与 IsoFLOPs / $\mu$P 协同工作？**
+
+<details><summary>参考思路与关键要点</summary>
+
+- **Cosine 的致命僵硬性**：Cosine 必须在开机前写死总步数 $T_{\max}$——若想中途追加新语料续训，学习率已跌到接近 0 学不动，强行重新拉高又会产生剧烈 Loss 震荡；且中途切出的中间 Checkpoint 处于高学习率区，评测表现虚低无法直接用于 Scaling 拟合或上线；
+- **WSD 的三重红利**：① 长期维持恒定高学习率（Stable 阶段），训练可以无限延续加料；② 随时可从任意步数分叉出一个短促的 10% 冷却退火分支（Decay），快速拿到多档算力 $C_1, C_2, C_3$ 的最优收敛点画 IsoFLOPs 曲线，而不必重头跑 3 次完整 Cosine；③ 冷却退火期恰好可以混入高密度代码/数学/长文本精品数据，实现“阶段退火 + 能力跃升”一举两得！配合 $\mu$P 按模型宽度缩放初始化与学习率，小代理模型调好的峰值学习率可直接迁移至千亿主力模型。
+
+</details>
+
+7. **`[Staff]` 架构规划三连追问：公司批给你 \$2,000,000 的 H100 算力预算（按有效吞吐折算约可用训练算力 $C \approx 4\times 10^{23}\text{ FLOPs}$），要求从零预训练一个面向内部编码与客服 Agent 的主力模型（上线后预计每日消耗 500 亿输出 Token，需服务 1 年以上）。请回答三连追问：**
+   - **追问 A（模型尺寸与数据规模敲定）**：如果盲从 Chinchilla $20N$ 你会训出多大参数模型？结合年推理量 $D_{\text{infer}} \approx 18\text{T Tokens}$，你会如何调整 $(N, D)$ 配比并给出数学论证？
+   - **追问 B（数据管线与防泄露验收体系）**：如何设计从 15 TB 原始网页+代码库+企业工单到最终 `.ds` 预分词打包分片的流水线，并保证线上自测评测集零污染？
+   - **追问 C（开机前探路实验与稳定性防线）**：在花掉这 \$2M 之前，你最多用 2% 预算（\$40K）做哪些前置探路实验？正式开跑后如何配置数值护栏与自动容错恢复，确保不因 Loss Spike 或节点挂掉浪费算力？
+
+<details><summary>Staff 级三连参考架构要点</summary>
+
+- **追问 A（全生命周期 $(N, D)$ 规划）**：
+  - 若盲从 Chinchilla $C=6ND, D=20N$：$N_{\text{chin}} = \sqrt{4\times 10^{23}/120} \approx \mathbf{57.7\text{B}}$，仅喂 $1.15\text{T}$ 数据。上线服务 $18\text{T}$ 推理 Token 将消耗 $2 \times 57.7\text{B} \times 18\text{T} = \mathbf{2.08\times 10^{24}\text{ FLOPs}}$（是训练算力的 **5.2 倍**，光推理 GPU 年账单就超 \$1,000 万！）；
+  - **推理感知过训决策**：将 Dense 模型压至 **$N \approx 8\text{B}\text{–}14\text{B}$**（或采用 3B–6B 活跃参数的轻量 MoE），把 $4\times 10^{23}$ 预算投向 **$D \approx 5\text{T}\text{–}8\text{T}$ 高质量代码/中英/推理语料**（$D/N \approx 400\text{–}800\times$）；不仅训练期内算力预算完全吻合，后续全年推理算力成本直接狂降 **$4\times\text{–}7\times$**，且单张 H100/RTX 4090 就能扛超高并发！
+- **追问 B（PB 级清洗 + 去污染流水线）**：
+  - 清洗层：用 `datatrove` 分片流式跑 URL/规则过滤 → 精确哈希 → MinHash LSH ($b=14, r=8$) 模糊去重 → 质量分类器打分与代码/数学上采样；
+  - 打包层：离线预分词并用 Best-Fit Packing 生成 8K 槽位 `.ds` 分片，同步固化 `cu_seqlens` 与文档级归零 `position_ids`（并用单元测试核验零跨文档泄露）；
+  - 去污染层：企业内部工单按原始 Ticket ID + 时间窗口严格切分冻结留出评测集，对公开评测集执行 13-gram 跨集去污染过滤并保留“全量 / 去污染”双分母基线报告。
+- **追问 C（\$40K 探路实验 + 线上稳定防线）**：
+  - **2% 探路实验**：① 跑 150M / 400M / 1B 三档小代理模型的 **IsoFLOPs** 验证当前语料配方与词表下的缩放斜率是否健康（若斜率异常平坦立刻停机查语料质量！）；② 借助 **$\mu$P** 在 400M 模型上扫描确认最优峰值学习率、Batch Size 临界点与权重衰减，无缝迁移到主力 14B 模型；③ 在 1B 模型上高学习率压测验证 QK-Norm + z-loss 抑制 Spike 有效性；
+  - **正式训练防线**：架构开启 **QK-Norm + Output z-loss ($\lambda_z=10^{-4}$) + WSD 调度**（最后 10% 冷却混入精品代码/推理/长上下文退火）；运行时部署 **因果隔离 EWMA 监控 + `torchtitan` 确定性断点 DataLoader + 异步内存检查点**，遇连续 Spike 自动回滚并隔离脏分片，保障全周期 Goodput 有效算力 > 95%。
 
 </details>

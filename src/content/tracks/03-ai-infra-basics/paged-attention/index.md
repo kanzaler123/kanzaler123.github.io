@@ -41,6 +41,14 @@ print(f"分页分配  : 占用 {paged_slots:>5} 槽 | 浪费率 = {(1 - used_slo
   2. **Block Table（块页表）**：每条请求的“目录清单”，把逻辑连续的句子映射到物理离散的块；
   3. **Copy-on-Write（写时复制）**：共享前缀零拷贝复用，只有分叉写入同一未满块时才复制一份私有副本。
 
+### 0.4 初学者最易踩中的 3 个认知误区（Myth vs Reality）
+
+| 常见误区（Myth） | 生产真相（Reality） | 忽视它的直接后果 |
+| :--- | :--- | :--- |
+| **误区 1**：“PagedAttention 把显存浪费从 70% 降到 4%，所以开了 vLLM 就永远不会 OOM 或显存不足。” | **PagedAttention 只消灭碎片与无效预留，不能无中生有变出物理显存！** 当所有并发请求的**真实活跃 Token 总和**吃光物理块池（`free_blocks == 0`）时，依然必须触发调度器抢占（Preemption：Recompute 或 Swap）或拒流！ | 上线时不设 `max_num_seqs` 上限，高峰期物理块池耗尽触发高频反复抢占重算（Thrashing），吞吐骤降 80%。 |
+| **误区 2**：“Prefix Caching 给每块 16 个 Token 算一个独立哈希 `hash(tokens[0:16])`，以后哪个请求出现相同 16 个词就能直接复用。” | **严重违背自回归 Causal Attention 物理定律！** 第 $k$ 块的 KV 向量取决于从第 $0$ 个 Token 到第 $k$ 块的**全部历史上下文和 RoPE 位置**。必须用**链式前缀哈希** $H_k = \text{hash}(H_{k-1}, \text{chunk}_k)$，且需比对原文防止 64-bit 哈希碰撞！ | “请翻译：Hello world”误复用了“请写代码：Hello world”的后半块 KV，模型静默吐出毫无逻辑的乱码！ |
+| **误区 3**：“`block_size` 设得越大（比如 128 或 256），页表越小、GPU 连续读写越快，性能肯定最好。” | 块太大会同时引发**两大反噬**：① 短回复（如 80-token 工具调用）尾部内部碎片暴涨至 40%–60%；② 前缀缓存复用粒度变粗，哪怕 System Prompt 第 120 个 Token 不同，整块 128 Token 全部无法命中！生产甜蜜点是 **`16`（Hopper MLA/FA3 可至 `32/64`）**。 | 短工具调用场景下显存有效并发暴跌 40%，多轮 Agent 前缀缓存命中率大幅缩水。 |
+
 ## 1. 为什么必须解决它？（第一性原理与真实痛点）
 
 自回归生成的最大不确定性在于：**请求进入引擎时，系统根本不知道模型会在第 50 个 Token 还是第 4,096 个 Token 吐出 `<eos>`**。早期推理引擎（如 FasterTransformer、Orca）由于 Attention Kernel 要求 KV Tensor 在物理显存上必须严格连续，被迫按 `max_seq_len` 为每条请求一次性静态切出一整块连续显存。
@@ -135,6 +143,78 @@ $$
 $$
 
 由于 `BlockTable` 本身极小（每请求几十到几百字节），可常驻 L1/L2 Cache，实测间接寻址开销极低（< 5%），换取的是 2×–4× 的并发吞吐暴涨！
+
+---
+
+### 2.5 全过程状态与地址推演（Worked Walkthrough：Block Table × CoW × `slot_mapping` × Cascade Attention）
+
+设物理块池容量 `num_blocks = 8`（物理块编号 `P0..P7`），`block_size = 16`。追踪 3 条真实请求从入队、Fork 分叉 CoW、写入物理槽位到释放后 APC 复活的完整状态演进：
+
+| 步骤 | 动作描述 | `Seq 1` 块表 | `Seq 2` 块表 | `Seq 3` 块表 | 关键物理块 `ref_count` / `filled` / `hash` | `free_lru` 队头→队尾 |
+| :---: | :--- | :---: | :---: | :---: | :--- | :--- |
+| **T1** | `Seq 1` 到达：20-tok Prompt（`[0..15]`, `[16..19]`） | `[P0, P1]` | — | — | `P0(ref=1, 16/16, h=H0)`<br>`P1(ref=1, 4/16, h=None)` | `[P2, P3, P4, P5, P6, P7]` |
+| **T2** | `Seq 2 = fork(Seq 1)`（并行采样 `n=2`，零拷贝！） | `[P0, P1]` | `[P0, P1]` | — | **`P0(ref=2)`、`P1(ref=2)`**（0 块新增，显存省 50%！） | `[P2, P3, P4, P5, P6, P7]` |
+| **T3** | `Seq 2` Decode 追加第 21 个 Token `999` → **触发 CoW！** | `[P0, P1]` | **`[P0, P2]`** | — | `P0` 保持 `ref=2`（绝不拷贝！）；`P1` 降为 `ref=1`；新分 `P2(ref=1, 5/16)` + GPU `copy_blocks(P1->P2)` | `[P3, P4, P5, P6, P7]` |
+| **T4** | 写入 `Seq 2` 第 21 个 Token 的 GPU `slot_mapping` 计算 | — | `pos=20 -> blk_idx=1 -> P2, off=4` | — | **`slot = P2 * 16 + 4 = 36`**！`store_kvcache` 零取模直接写入 `k_cache[36]`！ | `[P3, P4, P5, P6, P7]` |
+| **T5** | `Seq 1` 与 `Seq 2` 结束释放（惰性保留哈希！） | `[]` | `[]` | — | `P0(ref=0, h=H0)` 挂入 `free_lru` 尾部，**不擦除 `hash_to_block[H0]=P0`！** | `[P3..P7, P0, P1, P2]` |
+| **T6** | `Seq 3` 到达：共享前 16 tok `[0..15]` + 新问 `[70..75]` | — | — | **`[P0, P3]`** | 命中 `H0`！**从 `free_lru` 摘出 `P0` 复活（`ref=1`）**，跳过前 16 tok Prefill！新分 `P3` 装后 6 tok | `[P4..P7, P1, P2]` |
+
+#### FlashInfer Cascade Attention 共享前缀流量对比手算
+假设 `B = 32` 条 Agent 请求共享 `S_p = 4,096` tokens 系统提示词，各自有 `S_u = 512` tokens 独享后缀（Llama-3-8B BF16, `128 KiB/tok`）：
+- **传统 PagedAttention Decode**：每步 32 个 Query 各自扫全长 `4608` tokens，总 KV 读取流量 $= 32 \times 4608 \times 128\text{ KiB} = \mathbf{18.0\text{ GiB}}$（纯 Memory-bound！）；
+- **Cascade Attention 两级 LSE 合并**：
+  - Level 1（共享前缀）：把 32 个 Query 打包成矩阵，**只读 1 遍 4K 共享 KV** $= 1 \times 4096 \times 128\text{ KiB} = \mathbf{0.50\text{ GiB}}$（流量暴降 **32×**！）；
+  - Level 2（独享后缀）：各读各自 512 私有 KV $= 32 \times 512 \times 128\text{ KiB} = \mathbf{2.00\text{ GiB}}$；
+  - **合计仅读 `2.50 GiB`（较 `18.0 GiB` 直砍 86.1% 显存带宽，Decode Attention 实测提速 4×–6×！）**。
+
+---
+
+### 2.6 KV 分页与前缀管理架构选型决策树
+
+```mermaid
+flowchart TD
+    Start["设计推理引擎 KV Cache 显存管理层"] --> Q1{"核心负载特征是什么？"}
+    Q1 -->|"高共享多轮对话 / Agent 树形探索 / 任意粒度前缀"| S_Radix["首选 SGLang RadixAttention（压缩前缀树 + lock_ref + 叶子 LRU 驱逐）"]
+    Q1 -->|"通用高吞吐生产服务 / 极简稳定运维 / 异构层混部"| S_V1["首选 vLLM V1 KVCacheManager（固定块 B=16 + xxhash 链式 APC + O(1) 双向链表 LRU）"]
+    Q1 -->|"必须零改动直接调用第三方闭源/实验 FlashAttention 内核"| S_VAttn["考虑 OS 硬件虚拟内存方案 vAttention（cuMemCreate/Map 2MB 页，警惕短序列碎片）"]
+    S_Radix --> Kernel{"底层 Attention 执行内核选型？"}
+    S_V1 --> Kernel
+    Kernel -->|"共享前缀长且并发高 / GQA / 变长偏斜 Batch"| K_FI["FlashInfer（统一 BSR 抽象 + Plan/Run Split-KV + Cascade LSE 合并）"]
+    Kernel -->|"H100 超长无共享 Prefill"| K_FA3["FlashAttention-3（Hopper TMA + WGMMA + FP8）"]
+```
+
+---
+
+### 2.7 真实生产事故现场与排障诊断手册（War Stories & Debugging Playbook）
+
+#### 事故 1：自研 Prefix Caching 用单块独立 `hash(chunk)` 代替链式哈希，引发跨会话“幽灵串味乱码”
+
+- **① 事故现象与真实日志**：
+  某团队仿写简易 APC 时，为了方便调试直接用 `cur_hash = hash(tuple(chunk))` 索引物理块。上线后出现诡异客诉：两个完全不同领域的问题只要碰巧都包含一段常见 16-token 模板代码或 JSON 头部，模型就会突然吐出前一个用户的私有实体和乱码！
+- **② 底层根因链**：
+  Transformer 因果注意力的第 $i$ 块 $K_i, V_i$ 是前缀 `tokens[0 : (i+1)*B]` 经过全部 $L$ 层变换与 RoPE 位置编码的产物。未串联 `prev_hash` 时，不同前缀或不同偏移处的相同文本块撞出同一个哈希值，直接复用风马牛不相及的 KV 状态！
+- **③ 生产修复与防回归 CI 门禁**：
+  1. 严格使用链式哈希 $H_i = \text{xxh64}(H_{i-1} \,\|\, \text{chunk}_i)$，且匹配命中时效仿 `nano-vllm` 做一次 `blk.token_ids == chunk` 二次精确比对（消除 64-bit 极小概率哈希碰撞）；
+  2. **CI 门禁**：构造两条前 16 tok 不同、后 16 tok 相同的序列 `seqA = [1..16] + [99..114]` 与 `seqB = [201..216] + [99..114]`，硬断言 `allocate_prompt(seqB)` 的前缀命中数必须严格为 **`0`**！
+
+#### 事故 2：`store_kvcache_kernel` 遗漏 `if slot == -1: return` 哨兵保护，CUDA Graph Padding 静默踩烂物理块 0（System Prompt）
+
+- **① 事故现象与真实日志**：
+  团队给自研分页引擎加上 CUDA Graph 分桶填充（`B=13` 填到 `B=16`，尾部 3 个哑行 `slot_mapping = -1`）。开启 CUDA Graph 后，服务跑了 10 分钟突然所有共享 System Prompt 的请求开始集体胡言乱语：
+  ```text
+  [CUDA BUG] slot_mapping = [36, 52, ..., -1, -1, -1]
+  [TRITON WRITE] k_cache_ptr + (-1) * D -> WROTE GARBAGE TO OUT-OF-BOUNDS / BLOCK 0 MEMORY!
+  ```
+- **② 底层根因链**：`store_kvcache_kernel` 忘了在入口判断 `if slot < 0: return`，导致 Padding 槽位的 `-1`（或错误填成 `0`！）产生越界负偏移写或直接把哑数据覆盖写进 **物理块 0（恰好存着全服共享的 System Prompt！）**，污染了后续数千条请求！
+- **③ 生产修复与防回归 CI 门禁**：在 `store_kvcache` 入口硬加 `if slot < 0: return`（且绝不将 Padding 槽位设为 `0`！），并用 `compute-sanitizer --tool memcheck` 跑全套 CUDA Graph 桶回归测试。
+
+#### 事故 3：CoW 触发时未先检查兄弟分支引用计数，或释放序列忘把 `ref_count == 0` 块放回 `free_lru` 导致物理池缓慢泄漏
+
+- **① 事故现象与真实日志**：
+  开启 `n=4` 并行采样后，两种典型内存 Bug 相继爆发：① 漏写 `if last_blk.ref_count > 1:` 直接原地覆写末块，导致 4 条采样分支彼此踩踏生成出截断乱码；② 请求因客户端超时异常中止时跳过了 `free_sequence()`，运行 6 小时后 `num_free_blocks` 不可逆跌至 `0`，全服彻底锁死！
+- **② 生产修复与防回归 CI 门禁**：
+  1. 用 `try/finally` 确保任何异常/取消路径无条件执行 `free_sequence()`；
+  2. 每 100 步跑一次不变量自检断言：`sum(1 for b in blocks if b.ref_count == 0) == len(free_lru)` 且所有活跃块 `ref_count` 之和严格等于全部运行序列 `block_table` 引用总计数（本节点 `--mode bugs` 已内置这两类故障演示！）。
 
 ## 3. 工程实战与最小可运行代码
 
@@ -268,6 +348,24 @@ if __name__ == "__main__":
     run_demo()
 ```
 
+#### 预期定量压测基线表（Expected Quantitative Verification Output）
+
+| 验证场景（`budget = 65,536` tokens, `max_len = 4096`） | 连续预分配基线 | `PagedBlockManager` (`block_size=16`) | 提升与核心不变量 |
+| :--- | :---: | :---: | :--- |
+| **CoW 并行采样验证** | 整段拷贝全前缀 | 共享满块 `P0`，仅对半满末块触发 `CoW=(1, 2)` | 零拷贝共享前缀，零兄弟分支踩踏 |
+| **释放后 APC 复活验证** | 释放即清空 | `allocate_prompt` 命中 `16 tokens`（零重算） | `ref_count==0` 惰性留驻 `free_lru` |
+| **200 条长短混合压测（50~4096）** | 最大并发 **`16`**（利用率 ~`46%–52%`） | 最大并发 **`30–34`**（利用率 **`99.2%+`**） | **并发容量直接翻 ~2.0×**（若 `max_len=8192` 则翻 **4×**！） |
+
+#### PagedAttention 显存分页 8 项核对清单
+- [ ] 物理 KV Pool 是否在启动期一次性静态预分配，彻底消除运行期 `cudaMalloc` 阻塞与外部碎片？
+- [ ] `block_size` 是否选在 `16`（或针对 Hopper FA3/MLA 验证的 `32/64`），避免过小伤访存或过大伤碎片与前缀命中？
+- [ ] Prefix Caching 是否严格采用**链式哈希** $H_i = \text{hash}(H_{i-1}, \text{chunk}_i)$ 并辅以完整 Token 比对防碰撞？
+- [ ] `free_sequence` 是否仅在 `ref_count == 0` 时移入 `free_lru` 尾部（惰性保留哈希），且在任何异常/取消路径均有 `finally` 保证零块泄漏？
+- [ ] 修改共享块前是否严格校验 `ref_count > 1` 触发 Copy-on-Write（或如 vLLM V1 策略对未满尾块直接独立分配）？
+- [ ] GPU 写入内核 `store_kvcache` 是否检查 `if slot < 0: return`，严防 CUDA Graph Padding 踩烂物理块 0？
+- [ ] 是否定期核验不变量：`空闲池块数 + 活跃引用块数 == 总物理块数`？
+- [ ] 当高并发共享超长前缀时，是否启用 FlashInfer Cascade Attention 消除 $B\times$ 重复 HBM 前缀读取？
+
 ## 4. 融通精讲：开源书 × 公开课 × 标杆源码 × 论文合流
 
 ### 4.1 多源知识融通（统一视角与关键洞察）
@@ -341,13 +439,16 @@ if __name__ == "__main__":
 | 前沿论文 | Ye et al. (MLSys 2025) | **FlashInfer**：BSR 统一内核、Cascade Attention LSE 合并公式与 JIT 模板特化 | `papers/README.md` (`paged-attention`) |
 
 ## 5. 知识掌握清单
-- [ ] 清晰区分连续预分配 KV Cache 的三大浪费源：预留浪费、内部碎片、外部碎片
-- [ ] 能画出 PagedAttention 与操作系统虚拟内存（Logical/Physical Block、Block Table、RefCount、CoW）的一一映射
-- [ ] 能推导分页方案下的期望内部碎片率 $\frac{(B_{\text{blk}}-1)/2}{\bar{S}}$，解释为何浪费压至 < 4%
-- [ ] 清楚单物理块在 GPU 显存中的张量布局与字节计算公式，掌握 `block_size` 选太大/太小的工程权衡
-- [ ] 熟练描述 Copy-on-Write 的触发条件与精确 4 步执行序列（分配新块 → GPU 复制 → 降旧计数 → 改页表）
-- [ ] 理解自动前缀缓存（APC）为什么必须用“链式哈希”而非单块独立哈希，以及 LRU 淘汰策略
-- [ ] 了解 PagedAttention Kernel 的间接寻址计算式，理解 `slot_mapping` 如何把新 Token KV 写入离散物理槽
+- [ ] **[L1]** 清晰区分连续预分配 KV Cache 的三大浪费源：预留浪费、内部碎片、外部碎片
+- [ ] **[L1]** 能画出 PagedAttention 与操作系统虚拟内存（Logical/Physical Block、Block Table、RefCount、CoW）的一一映射
+- [ ] **[L1]** 能推导分页方案下的期望内部碎片率 $\frac{(B_{\text{blk}}-1)/2}{\bar{S}}$，解释为何浪费压至 < 4%
+- [ ] **[L2]** 清楚单物理块在 GPU 显存中的张量布局与字节计算公式，掌握 `block_size` 选太大/太小的工程权衡
+- [ ] **[L2]** 熟练描述 Copy-on-Write 的触发条件与精确 4 步执行序列，以及 vLLM V1 取消半块 CoW 改整块共享的架构取舍
+- [ ] **[L2]** 理解自动前缀缓存（APC）为什么必须用“链式哈希”+ 二次 Token 比对，以及惰性淘汰复活（Lazy Eviction）机制
+- [ ] **[L2]** 掌握 `slot_mapping = phys_block * block_size + offset` 与 `if slot < 0: return` 对保护 CUDA Graph Padding 的关键意义
+- [ ] **[L3]** 能横向对比软件页表（vLLM APC）、Radix Tree（SGLang）与硬件虚拟页（vAttention `cuMemCreate/Map`）三大流派的权衡
+- [ ] **[L3]** 掌握 FlashInfer 统一 Block-Sparse（BSR）表示、Plan-Run 负载均衡 Split-KV 与 Cascade Attention LSE 合并公式
+- [ ] **[L3]** 能设计物理块池引用计数泄漏检测不变量与 `free_blocks == 0` 触发调度器抢占的联动机制
 
 ## 6. 单卡动手 Lab
 > **TDD Kata 快速入口**：先在 `./labs/exercise.py` 手写分页显存池、零拷贝 Fork 与写时复制逻辑，再运行 `python scripts/run-labs.py --node paged-attention`（`--mode bugs` 复现兄弟分支踩踏与引用计数泄漏）。
@@ -361,6 +462,11 @@ if __name__ == "__main__":
 ### Lab 2：精读 `nano-vllm` 的 `store_kvcache` 并在单卡跑通真实物理块写入
 1. Clone `GeeeekExplorer/nano-vllm`，阅读 `nanovllm/engine/block_manager.py` 与 `nanovllm/layers/attention.py`。
 2. 在单卡上分配真实 FP16 `k_cache` 张量 `[num_blocks, 16, 8, 128]`，将你 `PagedBlockManager` 生成的 `block_table` 转换为每 Token 的一维 `slot_mapping = phys_block_id * block_size + offset`，验证离散写入后按 `block_table` 读回的结果与连续张量逐元素 `torch.equal`。
+
+### Stretch Challenges（分页引擎进阶挑战）
+1. **Challenge 1 · O(1) 双向链表 LRU + 哈希碰撞校验**：仿照 `vllm/v1/core/block_pool.py` 改写 `PagedBlockManager`，增加 `token_ids` 碰撞二次比对与每步引用计数一致性断言，并在 `10,000` 次随机 `allocate/fork/append/free` 模糊测试中验证 0 块泄漏、0 碰撞误复用。
+2. **Challenge 2 · 手写两级 Cascade Attention 数值等价验证**：在纯 PyTorch 中构造 16 条共享 512-tok 前缀 + 各自 64-tok 私有后缀的请求，手写两级注意力与 LogSumExp 合并公式，验证与直接拼接全量注意力的最大绝对误差 `< 1e-5` 并核算 HBM 流量降幅。
+3. **Challenge 3 · 对比块级 APC vs 字符/Token 级 Radix Tree 命中率**：在 50 条真实多轮对话轨迹（含不整除 16 的动态插槽）上，分别用 `PagedBlockManager (B=16)` 和极简 `RadixCache` 仿真统计平均前缀命中率差异。
 
 ## 7. 过关自检题（含折叠参考要点）
 
@@ -408,5 +514,42 @@ if __name__ == "__main__":
 <details><summary>参考思路与定量要点</summary>
 
 **PagedAttention 只能消除碎片，不能无中生有变出物理显存。** 当所有活跃请求的**真实已生成 Token 总数**之和触及物理块池上限（320,000 Tokens）时，引擎必须由<strong>调度器（Scheduler）</strong>介入执行**抢占（Preemption）**：挑选低优先级请求（通常按 LIFO 踢出最近加入的请求），将其物理 KV 块<strong>换出到 CPU 内存（Swap）</strong>或**直接丢弃待后续重算（Recomputation）**，立即释放物理块给高优先级请求完成吐字并释放全部显存——这正是下一章《连续批处理与引擎调度》的核心主题。
+
+</details>
+
+5. **【L2 · 架构演进】vLLM V0 费尽心思实现了细粒度的半块 Copy-on-Write，为什么 vLLM V1 反而删掉了半块 CoW、只保留整块前缀共享？**
+
+<details><summary>参考思路与关键要点</summary>
+
+- **极低边际收益 vs 极高工程复杂度**：在 `block_size=16` 下，一条 2,000-token 共享序列的满块占 125 块（99.2%），最后那个未满尾块最多只存 1–15 个 Token（不到 0.8% 显存！）。为了共享这区区几个 Token 的尾块，V0 不得不维护复杂的 `copy_blocks` 同步内核、写时分裂状态机与多级 Allocator；
+- **V1 化繁为简**：所有并行采样或共享前缀分支零拷贝共享全部已满前缀块，仅对各自的尾块直接分配独立物理块，保留 99%+ 共享收益的同时彻底消灭 `copy_blocks` 同步开销，并顺滑兼容了 MLA、Sliding Window 与 Hybrid Mamba 异构层池化！
+
+</details>
+
+6. **【L2/L3 · 系统流派对比】vAttention 提出直接用 CUDA 虚拟内存 API（`cuMemCreate / cuMemMap`）让 GPU 硬件 MMU 自动完成分页，这样甚至不需要改写 FlashAttention 内核！既然如此，为什么 vLLM 和 SGLang 目前依然坚持用户态软件页表（BlockTable / RadixTree）？**
+
+<details><summary>参考思路与工程权衡</summary>
+
+- **硬件页粒度过大（2 MiB 硬约束）**：CUDA 底层物理内存分配最小粒度是 `2 MiB`（而非 4 KB）。对于 Llama-3-8B FP8 KV（`64 KiB/tok`），1 个 2 MiB 硬件页等于 32 个全层 Token（单层独立分配更会导致单层 2 MiB 对应 `1,024` 个 Token 槽位！），短对话场景下内部碎片瞬间反弹回 40%–70%；
+- **前缀共享与跨设备调度灵活性**：软件 `BlockTable` / `RadixTree` 在用户态做 `ref_count` 共享、O(1) 哈希复活、Cascade Attention 前缀合并以及 Host DRAM 异步卸载（LMCache）完全不依赖内核驱动页表操作，跨 AMD ROCm / TPU / 国产 NPU 零阻力可移植！
+
+</details>
+
+7. **【L3 · Staff 级 3 轮连环架构追问】假设你要为一家混合运行 Gemma-2（交替 Full Attention + Sliding Window Attention）、DeepSeek-V3（MLA）与传统 Llama-3（GQA）的多模型推理平台重构 KV 内存管理器，面试官连续追问：**
+   - **Turn 1**：同一个模型里既有 Full Attention 层（需保存全部 32K KV）又有 Sliding Window 层（只需保留最近 4K KV），如果全按 32K 统一分配物理块会浪费多少显存？你怎么效仿 vLLM V1 的 `KVCacheGroup` 设计异构统一物理页池？
+   - **Turn 2**：32 个并发 Agent 请求同时带着一份 8K 的公共代码规范 System Prompt 和各自 256-token 私有查询进入 Decode，即使开了 PagedAttention + APC 物理零拷贝共享，HBM 读取带宽依然飙高——为什么“显存只存了 1 份，却被 GPU 读了 32 遍”？怎么用 Cascade Attention 破局？
+   - **Turn 3**：如何把这套单机分页 BlockPool 扩展为支持 **多级存储（GPU HBM ↔ Host DRAM ↔ 本地 NVMe / RDMA 远端池）** 的分布式 KV 缓存层，并保证多租户间绝对不发生越权前缀复用？
+
+<details><summary>参考思路与 Staff 级三轮连环应答框架</summary>
+
+- **Turn 1（异构 `KVCacheGroup` 按物理页字节对齐池化）**：
+  - 若一半层是 4K 滑窗、一半层是 32K Full Attention，统一按 32K 分配会导致滑窗层浪费 `(32-4)/32 = 87.5%` 显存（整模型白白浪费 43.75% KV 池！）。
+  - **解法（`KVCacheGroup` + 环形回收）**：按注意力类型把层分成 `FullGroup` 与 `SlidingWindowGroup`，统一让每组单个逻辑块占用**完全相同的物理页字节数**，共用同一个 `BlockPool`；当滑窗层推进超过 4K 窗口时，立即回收滑出窗口的旧物理块还给全局池供 Full 层或新请求使用，实现近 0 浪费！
+- **Turn 2（存储零拷贝 ≠ 读取零重复：Cascade Attention 破局）**：
+  - PagedAttention 的 `ref_count=32` 只让 8K 公共前缀在 HBM 里占 1 份空间，但普通 PagedAttention Kernel 是按每个请求独立发射读取的——32 个线程块各自沿着自己的 `BlockTable` 把同一份 8K 前缀从 HBM 重复搬了 **32 遍**（带宽浪费 32×，且 L2 Cache 塞不下全层共享 KV！）！
+  - **解法**：使用 **FlashInfer Cascade Attention**（或两阶段 Prefix-Aware Attention），先把 32 个请求的新 Query 拼成 `[32, H, D]` 矩阵，对共享 8K 前缀**合并只读 HBM 1 次**（瞬间变 Compute-bound），再各自读 256 私有后缀，最后用精确 LogSumExp 公式合并，把共享部分 HBM 读取量直砍 32×！
+- **Turn 3（分层 KV 块池 + 多租户命名空间盐值隔离）**：
+  - **分层存储**：物理块在 HBM `free_lru` 淘汰时不直接丢弃，而是经由异步 DMA Copy Stream 写往 Host DRAM 环池（甚至 RDMA 共享池），并在全局元数据目录维护 `block_hash -> (tier, location)`，命中二级缓存时由预取流异步搬回 HBM；
+  - **多租户安全防侧信道**：绝不能把所有租户的链式哈希混在同一个全局空间（否则恶意租户可通过探测 TTFT 计时侧信道猜出其他租户的私有 Prompt，甚至误命中！）；必须在第 0 块链式哈希种子中强制混入 **`tenant_id` 盐值** $H_0 = \text{hash}(\text{tenant\_id}, \text{chunk}_0)$，仅对平台显式声明公开的公共系统模板允许跨租户共享！
 
 </details>

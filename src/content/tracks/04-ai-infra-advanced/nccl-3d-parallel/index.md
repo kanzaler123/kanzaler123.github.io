@@ -48,6 +48,16 @@ print(f"所有卡完全一致: {ranks[0]} (每卡发送 {sent_elems} 块 == 2*(N
   2. **Column + Row Parallel（Megatron TP）**：第一层列切直接过逐元素 GeLU（零通信），第二层行切后只做 1 次 AllReduce；
   3. **1F1B 流水线气泡**：按层切分产生的首尾空闲时间占比 $\frac{p-1}{m+p-1}$，靠加大 Micro-batch $m$ 压扁。
 
+### 0.4 初学者常见误区（Myth vs Reality）
+
+| 常见误区（Myth） | 工程真相（Reality） |
+| :--- | :--- |
+| **误区 1**：跨机开 `TP = 16` 虽然 IB 慢了点，但只要把 Batch Size 调得足够大就能像 FSDP 一样把通信藏住。 | **完全不可能！** 在 TP 的计算-通信重叠公式里，$T_{\text{comp}} \propto b s h d_{\text{ff}} / t$ 与 $T_{\text{comm}} \propto b s h$ 中的 **$b$ 和 $s$ 被精确消去**！能否藏住只取决于模型隐藏维宽度与硬件算力带宽比 $t_{\max} \approx 1.5 d_{\text{ff}} / (C_{\text{gpu}} / W_{\text{link}})$，加大 Batch 丝毫救不了跨机 TP。 |
+| **误区 2**：1F1B 流水线调度比 GPipe 高级，能把理论气泡率 $\frac{p-1}{m+p-1}$ 直接砍半。 | 标准 1F1B 与 GPipe 的**理论气泡率公式一模一样**！1F1B 真正的神来之笔是把 Stage 0 的峰值激活显存从 **$O(m)$ 压降到 $O(p)$**，从而允许你放心拉大 $m \ge 4p$ 来间接压扁气泡；真正直接砍气泡的是 **Interleaved 1F1B**（除以 $v$）与 **ZeroBubble / DualPipe**。 |
+| **误区 3**：开启 Sequence Parallelism（SP）会在每层前后新增额外通信，拖慢训练速度。 | **总通信量一字节都没变！** SP 只是把原本 RowParallel 出口的 1 次 `AllReduce`（$2\frac{t-1}{t}\Psi_{\text{act}}$）拆成出口的 `ReduceScatter`（$\frac{t-1}{t}$）与下层入口的 `AllGather`（$\frac{t-1}{t}$），白嫖零额外通信就消灭了 LayerNorm/Dropout/Residual 区的全部重复激活显存。 |
+| **误区 4**：开启 Full Activation Checkpointing 后 GPU 算力更忙了，因此 MFU 会变高。 | 开启重计算提升的是 **HFU（硬件 FLOPs 利用率，按 $8ND$ 算）**，但有效模型产出仍严格按 **$6ND$** 核算 **MFU**！重计算让单步墙钟时间延长约 25%–33%，如果显存本就够用却盲开重计算，真实 MFU 反而会暴跌。 |
+| **误区 5**：把 3D 并行中的 `PP` 与 `ZeRO-3` 强强联合，显存最省、速度最快。 | 经典反模式！PP 为了压气泡需要 $m \ge 4p$ 个 Micro-batch（如 $m=32$），叠加上 ZeRO-3 “算完即扔权重”会在**同一个 Step 内被迫反复执行 32 次全网权重 `AllGather`**，通信直接爆炸。工业黄金组合是 **`TP+SP + PP + ZeRO-1`**（或设 `PP=1` 走纯 FSDP2/HSDP）。 |
+
 ## 1. 为什么必须解决它？（第一性原理与真实痛点）
 
 用第一性原理算一笔硬账：训练一个 **70B Dense 模型（如 Llama-3-70B）** 过 **15T Tokens**，所需总浮点运算量为 $C \approx 6 N D = 6 \times 70\times 10^9 \times 15\times 10^{12} = \mathbf{6.3 \times 10^{24}\text{ FLOPs}}$。
@@ -140,6 +150,78 @@ $$
 $$
 
 （长序列 $s \ge 8\text{K}$ 时，需在分子加上 Attention 项 $12 \cdot L \cdot h \cdot s^2$ / 序列）。工业界优秀 Dense 3D 并行训练 MFU 通常在 **40%–55%**（H100 集群）。**3D 配比四步法**：① 先定 **TP+SP $\le 8$**（吃满单机 NVLink，优先放下模型与激活）；② 仍放不下则跨机上 **PP**（同时保持 $m \ge 4p$ 或开 Interleaved 控气泡）；③ 其余全部给 **DP + ZeRO-1/2**（或机内 FSDP2），通过 Gradient Bucketing 与反向计算异步重叠；④ 若激活仍爆，再叠加 Selective Checkpointing。
+
+### 2.5 端到端手算案例（Worked Numerical Walkthrough）
+
+让我们亲手为 **64 张 80 GB H100 SXM（8 机 × 8 卡，机内 NVLink 单向 $450\text{ GB/s}$，跨机单口 400G IB 有效 $45\text{ GB/s}$，单卡峰值 $989\text{ TFLOPS}$ / 有效 $500\text{ TFLOPS}$ BF16）** 全参训练 **Llama-3-70B（$\Psi=70\text{B}, L=80, h=8192, d_{\text{ff}}=28672, a=64, n_{\text{kv}}=8$，Global Batch = 64 条 × 4096 = 262,144 Tokens）** 做一次完整的 3D 并行定量规划与 MFU 对账：
+
+1. **第一步：校验 TP 上限与通信账本**
+   - 机内 NVLink 算力带宽比 $\alpha_H^{\text{NVL}} = 500\text{T}/450\text{G} = 1,111\text{ FLOPs/B}$ $\Rightarrow t_{\max}^{\text{NVL}} \approx 1.5 \times 28672 / 1111 = \mathbf{38.7} \gg 8$；
+   - 跨机 IB 算力带宽比 $\alpha_H^{\text{IB}} = 500\text{T}/45\text{G} = 11,111\text{ FLOPs/B}$ $\Rightarrow t_{\max}^{\text{IB}} \approx \mathbf{3.87} < 16$；
+   - 结论铁律：**锁死 `TP = 8` + `SP` 在单机 NVLink 域内！** 单卡每层前反向 4 次 TP/SP 通信总字节（$b=1, s=4096$）：
+
+     $$
+     V_{\text{TP/layer}} = 16 \cdot \frac{7}{8} \cdot 1 \cdot 4096 \cdot 8192 = \mathbf{469.8\text{ MB/layer}}
+     $$
+
+     在 $450\text{ GB/s}$ NVLink 上仅耗 **$1.04\text{ ms/layer}$**，相比该层单卡约 $5.8\text{ ms}$ 的前反向计算占比不到 18%（且反向 $dX$ 通信可进一步藏在 $dW$ GEMM 背后压至 ~10%！）。
+
+2. **第二步：选定 `PP = 4 (Interleaved v = 2)` + `DP = 2 (ZeRO-1)` 与静态显存对账**
+   - 总静态显存 $16\Psi = 1,120\text{ GB}$；
+   - 每卡权重 + 梯度（经 `TP=8, PP=4` 切分 32 份）：$4\Psi / 32 = 280 / 32 = \mathbf{8.75\text{ GB}}$；
+   - 每卡 AdamW 优化器状态（经 `TP*PP*DP = 64` 路 ZeRO-1 全切）：$12\Psi / 64 = 840 / 64 = \mathbf{13.13\text{ GB}}$；
+   - **单卡静态合计仅 `21.88 GB`**，为 80 GB H100 留出足足 58 GB 激活与缓冲空间！
+
+3. **第三步：流水线气泡率、首尾不均修正与 MFU 核算**
+   - 每个 DP 副本分担的 Micro-batch 数量：$m = G / (DP \times b) = 64 / (2 \times 1) = \mathbf{32}$；
+   - 普通 1F1B 气泡率：$\frac{p-1}{m+p-1} = \frac{3}{32+3} = 8.57\%$；
+   - 开启 **Interleaved 1F1B ($v=2$)**（每卡挂 2 个间隔的 10 层块）：气泡率直接腰斩至 $\frac{3}{2\times 32 + 3} = \mathbf{4.48\%}$！
+   - **Stage 0 激活峰值校验**：1F1B 稳态下 Stage 0 最多同时挂 $p=4$ 个 Micro-batch 的未释放激活（而 Stage 3 仅挂 1 个），且 Stage 0 多出 128K Embedding、Stage 3 多出 128K LM-Head；工程上把 80 层按 `[19, 21, 21, 19]` 非均匀配层防止首尾 Stage 成为木桶！
+   - **端到端 MFU 对账**：单个 Global Step 总有效 FLOPs = $6 \times 70\text{B} \times 262{,}144 = \mathbf{1.101 \times 10^{17}\text{ FLOPs}}$。若实测单步墙钟耗时为 **$3.45\text{ s}$**（即 $75,984\text{ tok/s}$），则集群真实 MFU 为：
+
+     $$
+     \text{MFU} = \frac{1.101 \times 10^{17} / 3.45}{64 \times 989 \times 10^{12}} = \mathbf{50.4\%}
+     $$
+
+     若此处误开了 Full Checkpointing 导致单步变慢到 $4.45\text{ s}$，虽然 HFU 看似涨到 `52.1%`，真实 MFU 会立刻跌至 **39.1%**！
+
+### 2.6 3D/5D 并行拓扑映射决策树与权衡矩阵
+
+```mermaid
+flowchart TD
+    START["给定集群卡数 N, 拓扑与目标模型规模 Psi"] --> Q1{"单机 8 卡 FSDP2 / ZeRO-3 能否装下静态 + 激活?"}
+    Q1 -->|"能 (如 7B-32B Dense)"| HSDP["首选 HSDP (机内 FSDP2 + 机间 DDP)<br/>0 流水线气泡, 代码最简, 高 MFU"]
+    Q1 -->|"不能 (如 70B-405B Dense)"| Q2["先设 TP = 8 + SP 严格锁死在机内 NVLink 域<br/>(绝不跨 IB 做 TP!)"]
+    Q2 --> Q3{"模型按 TP=8 切分后仍放不下或序列超长 (>=64K)?"}
+    Q3 -->|"超长序列激活主导"| CP["引入 Context Parallelism (机内 Ulysses / 机间 ZigZag Ring)"]
+    Q3 -->|"模型层数/权重主导"| PP["跨机引入 PP (Interleaved 1F1B, 保 m >= 4p)<br/>首尾 Stage 少排 1-2 层防 Embedding/Head 木桶"]
+    CP --> DP["剩余全部节点给 DP + ZeRO-1 (DistributedOptimizer)<br/>严禁 PP 叠 ZeRO-3; 梯桶异步重叠"]
+    PP --> DP
+```
+
+| 并行轴 | 最佳部署互联域 | 切分对象 | 通信原语 | 主要性能瓶颈 / 调优死穴 |
+| :--- | :--- | :--- | :--- | :--- |
+| **TP + SP** | 机内 NVLink ($\le 8$) | 单层权重 + 全部激活 | `AllGather` + `ReduceScatter` | 通信卡在关键路径且无法靠大 Batch 摊薄 |
+| **PP (1F1B / VPP)** | 跨机 IB/RoCE | 模型层深度 | 轻量 P2P `Send/Recv` | 小 $m$ 气泡大；Stage 0 挂 $p$ 份激活易 OOM；首尾词表不均 |
+| **DP + ZeRO-1/2** | 跨机 IB/RoCE | 优化器 / 梯度 | 步末分桶 `RS + AG` | 步内无通信，梯度累积 $m$ 越大通信越隐形 |
+| **ZeRO-3 / FSDP2** | 机内 NVLink（跨机需大 $B_{\text{local}}$） | 参数 + 梯度 + 优化器 | 逐层 `AG` + `RS` | 严禁叠加大 $m$ 的 PP；跨机小 Batch 必露通信气泡 |
+
+### 2.7 生产级排障实录（Production War Stories & Debugging Playbook）
+
+#### 事故一：手写 Ring-AllReduce 与 1F1B 流水线在小张量下运行正常，张量放大到 16 MB 后全集群永久死锁（Hang）！
+- **现场症状**：单元测试用 1 KB 张量跑 4 进程 Ring-AllReduce 与 P2P 1F1B 一切正常；一上真实 16 MB 梯度张量，所有进程瞬间卡死在 `dist.send()` 处直到 NCCL 30 分钟 Watchdog 超时崩溃。
+- **排查根因**：代码里写了同步阻塞的 `dist.send(x, dst=right); dist.recv(buf, src=left)`！小张量（< Eager 阈值 ~64 KB）直接拷贝进内核 Socket/RDMA Eager 缓冲立即返回，掩盖了死锁；张量超过 Rendezvous 阈值后，`send` 必须死等对端调用 `recv` 才返回——环上所有卡全卡在 `send`，形成经典 **环形通信死锁**！
+- **根治方案**：① 所有双向/环形 P2P 通信统一使用 **`dist.batch_isend_irecv([P2POp(isend, ...), P2POp(irecv, ...)])`** 一次性原子提交，或按奇偶 Rank 交错收发（偶数先发后收、奇数先收后发）；② CI 单测强制同时测 `1 KB` 与 `32 MB` 两种载荷尺寸。
+
+#### 事故二：70B 模型 4-Stage 1F1B 训练（80 层均分每 Stage 20 层），Stage 1/2 显存才占 52 GB，Stage 0 却反复 OOM！
+- **现场症状**：`TP=8, PP=4` 均分 80 层，按平均显存算每卡宽裕剩 28 GB；但一开跑 `Rank 0..7`（Stage 0）立刻 OOM 崩掉，而 Stage 1/2/3 远未触顶。
+- **排查根因**：双倍不对称叠加在 Stage 0 上：① 1F1B 热身阶段 Stage 0 必须同时挂住 **$p = 4$ 个 Micro-batch 的前向激活**（而 Stage 3 只挂 1 个）；② Stage 0 额外背负了 128K 大词表 `Embedding` 权重与输入预处理，而 Stage 3 背负了 `LM-Head` + Cross-Entropy 峰值！
+- **根治方案**：采用 **非均匀分层配比（Uneven Pipeline Splitting）**，将 `[20, 20, 20, 20]` 调整为 `[18, 22, 22, 18]`（Megatron-LM 支持 `--decoder-first-pipeline-num-layers` / `--decoder-last-pipeline-num-layers`），并在必要时仅对 Stage 0 开启 Selective Checkpointing，完美削平显存木桶。
+
+#### 事故三：开启 Sequence Parallelism（SP）后，70B 模型验证集 Loss 跑了 5,000 步比单机基准高出 0.08 且梯度逐渐漂移！
+- **现场症状**：手改框架加入 Megatron SP 后吞吐与显存双双达标，前 500 步 Loss 看起来也在降，但 5,000 步后发现与单卡对照存在不可忽视的收敛退化。
+- **排查根因**：核对参数检查点发现同一 TP 组内 8 张卡上的 `RMSNorm.weight` 参数居然**各自越走越偏、彼此不再相等**！因为在 SP 模式下，每张卡的 `RMSNorm` 只处理了本地 $s/8$ 切片的 Token，反向算出的 `RMSNorm.weight.grad` 仅是局部 $1/8$ 梯度；工程实现漏掉了在 `optimizer.step()` 前对所有标有 `sequence_parallel=True` 的参数梯度补做一次跨 TP 域的极小 `AllReduce`！同时排查还抓出 `RowParallel` 中把 `bias` 误加在了 `AllReduce` 之前导致偏置被放大了 `8×`。
+- **根治方案**：① 在分布式单元测试中固化 **全参数多卡一致性断言**：每步 `opt.step()` 后核对 TP 组内所有 Replicated 参数（Norm、RowParallel Bias）误差严格 `== 0.0`，且对比 1 卡基准全模型梯度 `< 1e-4`；② 严格在 `RowParallel` 归约之后加 Bias，并注册 SP 参数梯度同步钩子。
 
 ## 3. 工程实战与最小可运行代码
 
@@ -254,6 +336,26 @@ if __name__ == "__main__":
     mp.spawn(worker, args=(2,), nprocs=2, join=True)
 ```
 
+**预期定量输出对照表（单机多进程精确对齐 + 64×H100 70B 方案对比）**：
+
+| 验证场景 / 配置 | 核心观测指标 | 预期精确结果 | 工程判据解读 |
+| :--- | :--- | :---: | :--- |
+| **`ring_allreduce_demo.py`** (4 进程) | `max_err` vs `dist.all_reduce` | **$< 10^{-6}$** | 每卡严格发送 $2\frac{3}{4}\Psi = 1.5\Psi$，零阻塞死锁 |
+| **`megatron_tp_mlp_demo.py`** (2/4 进程) | `err_y, err_dX, err_dW1, err_dW2` | **全部 $< 10^{-5}$** | 验证前向 1 次 `AR` + 反向 1 次 `AR` 与单卡完全等价 |
+| **64×H100 70B：`TP=8, PP=4 (v=2), DP=2 + Z1`** | 静态显存 / 气泡率 / 预期 MFU | `21.9 GB` / `4.5%` / **`48%–54%`** | 机内吃满 NVLink、跨机极轻 P2P+低频 Z1，经典高稳配方 |
+| **64×H100 70B：`TP=16, PP=2, DP=2`** (反例) | 跨机 TP 通信暴露 | MFU 暴跌至 **`< 22%`** | 跨机 IB 无法被大 Batch 掩盖，违反 TP 拓扑铁律 |
+| **64×H100 70B：`TP=8, PP=4, DP=2 + Z3`** (反例) | 单步反复重拉参数 | 跨机通信暴涨 $32\times$ | `PP + ZeRO-3` 灾难组合，线上严禁出现 |
+
+**分布式 3D 并行上线前 8 项工程检查清单**：
+1. 跑 `nccl-tests`（`all_reduce_perf` / `sendrecv_perf`）核验机内 NVLink（~380–450 GB/s）与跨机 IB（~40–45 GB/s/NIC）实测总线带宽达标后再开训；
+2. 确认逻辑 `DeviceMesh` 最内层轴（TP+SP）严格落在单机 NVLink 域内（$\le 8$），跨机绝不拉 TP；
+3. 为所有 P2P 环/流水通信使用 `dist.batch_isend_irecv` 或奇偶交错调度，并在 32 MB 大张量下做零死锁验证；
+4. 开启 SP 时，强制验证 `RMSNorm/LayerNorm` 权重梯度在 TP 域内完成了同步归约，且 `RowParallel` Bias 严格在归约后相加；
+5. 开启 PP 时保持 $m \ge 4p$（或启用 Interleaved 1F1B），并对首尾 Stage 执行非均匀配层（少放 1–2 层）消除 Embedding/LM-Head 显存与耗时偏斜；
+6. 严禁同时开启大微批 PP 与 ZeRO-3；跨机大集群统一采用 `TP+SP + PP + ZeRO-1/DistributedOptimizer` 或 `PP=1` 下的 HSDP/FSDP2；
+7. 核算并上报 MFU 时严格使用 $6ND$（长序列加 $12Lhs^2$）作为分子，明确区分 MFU 与重计算后的 HFU；
+8. 用 `nsys` 抽样捕获 2 步集群 Trace，肉眼核对反向 $dX$ 通信是否与 $dW$ GEMM 重叠、DP 梯度桶是否与反向重叠。
+
 ## 4. 融通精讲：开源书 × 公开课 × 标杆源码 × 论文合流
 
 ### 4.1 多源知识融通（统一视角与关键洞察）
@@ -351,17 +453,27 @@ if __name__ == "__main__":
 
 
 ## 5. 知识掌握清单
-- [ ] 熟记 5 大 NCCL 集合通信原语的语义、最优通信量公式及典型使用场景
-- [ ] 能一步步画出 Ring-AllReduce 的 Scatter-Reduce 与 AllGather 两阶段，推导出 $2\frac{N-1}{N}\Psi$ 并说出其延迟缺陷与 Tree 解法
-- [ ] 能解释 DDP 的 Gradient Bucketing 为什么能将反向通信隐藏在逐层反向计算之后
-- [ ] 能写出 Megatron TP（MLP 列切 + 行切、Attention 按 Head 切）的前反向 `autograd.Function` 通信钩子
-- [ ] 理解 Sequence Parallelism 如何将 `AllReduce` 拆成 `ReduceScatter + AllGather` 零增通信消灭重复激活
-- [ ] 能独立推导 GPipe / 1F1B 气泡率 $\frac{p-1}{m+p-1}$ 与 Interleaved 1F1B $\frac{p-1}{vm+p-1}$，明确 1F1B 省的是激活显存
-- [ ] 掌握 MFU $6ND$ 公式（含为何开启重计算分子仍用 $6ND$）
-- [ ] 面对具体集群（卡数、显存、NVLink/IB 带宽）与模型规模，能定量设计合理的 `(TP, PP, DP, ZeRO)` 方案
+- [ ] `[L1]` 熟记 5 大 NCCL 集合通信原语（Broadcast/RS/AG/AR/All-to-All）的语义、最优通信量公式及典型使用场景
+- [ ] `[L1]` 能一步步画出 Ring-AllReduce 的 Scatter-Reduce 与 AllGather 两阶段，推导出 $2\frac{N-1}{N}\Psi$ 并说出其延迟缺陷与 Tree 解法
+- [ ] `[L1]` 掌握 MFU $6ND$ 公式（含长序列 Attention 项及为何开启重计算分子仍死守 $6ND$ 而非 HFU）
+- [ ] `[L2]` 能解释 DDP 的 Gradient Bucketing 为什么能将反向通信隐藏在逐层反向计算之后，以及为何不可过小或过大设桶
+- [ ] `[L2]` 能写出 Megatron TP（MLP 列切 + 行切、Attention 按 Head 切）的前反向 `autograd.Function` 通信钩子，并说明为何不能先行切后列切
+- [ ] `[L2]` 理解 Sequence Parallelism 如何将 `AllReduce` 拆成 `ReduceScatter + AllGather` 零增通信消灭重复激活，并规避 Norm 梯度与 Bias 陷阱
+- [ ] `[L2]` 能独立推导 GPipe / 1F1B 气泡率 $\frac{p-1}{m+p-1}$ 与 Interleaved 1F1B $\frac{p-1}{vm+p-1}$，明确 1F1B 省的是 Stage 0 峰值激活显存
+- [ ] `[L3]` 能从算力带宽比推导 TP 重叠上限 $t_{\max} \approx 1.5 d_{\text{ff}} / (C_{\text{gpu}}/W_{\text{link}})$，解释为何加大 Batch 救不了跨机 TP
+- [ ] `[L3]` 深入理解 Megatron 反向 $dX$ 通信与 $dW$ GEMM 异步重叠、ZeroBubble $B/W$ 拆解以及严禁 `PP + ZeRO-3` 叠加的底层机理
+- [ ] `[L3]` 面对具体集群（卡数、显存、NVLink/IB 带宽）与模型规模，能定量设计 `(TP, SP, PP, v, DP, ZeRO)` 方案并平衡首尾 Stage 显存
 
 ## 6. 单卡适配动手 Lab
 > **TDD Kata 快速入口**：先在 `./labs/exercise.py` 实现 Ring-AllReduce 步进仿真、$\alpha$-$\beta$ 延迟公式与 Megatron TP MLP，再运行 `python scripts/run-labs.py --node nccl-3d-parallel`（`--mode bugs` 复现先行切过 GeLU 崩塌与 PCIe 延迟悬崖）。
+
+### Kata 输入/输出验证契约
+
+| 核心验收模块 | 输入契约 | 必须通过的关键不变量 |
+| :--- | :--- | :--- |
+| **Ring-AllReduce 步进仿真** | $N$ 卡张量列表 | 严格走完 $N-1$ 步 Scatter-Reduce + $N-1$ 步 AllGather，各卡结果全等且单卡发送量严格为 $2\frac{N-1}{N}\Psi$ |
+| **$\alpha$-$\beta$ 延迟与 Ring/Tree 模型** | 卡数 $N$、消息体积 $\Psi$、$(\alpha, B)$ | 精确计算 $T_{\text{ring}}$ 与 $T_{\text{tree}}$，识别大集群小消息的 Tree 胜出拐点 |
+| **Megatron TP MLP 验证** | 输入 $X$ 与切分权重 $W_1, W_2$ | 列切过 GeLU 零通信 + 行切后 1 次 `AllReduce`，与单卡计算误差 $< 10^{-5}$ |
 
 ### Lab 1：单机多进程 Ring-AllReduce + Megatron TP/SP 闭环验证（`./labs/lab1_ring_and_tp.py`）
 1. **实验步骤**：先跑通第 3 节的 4 进程 `ring_allreduce_demo.py` 与 2/4 进程 `megatron_tp_mlp_demo.py`；随后进阶改造 `MegatronTPMLP`：① 补全 **Bias 项**的正确切分与归约（思考：`RowParallel` 的 Bias 必须在 `AllReduce` **之后**加一次，否则会被重复加 `world` 倍！）；② 在 MLP 入口加一层 `LayerNorm` 并改造为 **Sequence Parallelism**（入口 `AllGather` 替代 `_CopyToTP`，出口 `ReduceScatter` 替代 `_ReduceFromTP`），验证前向与全梯度误差 `< 1e-5`。
@@ -373,9 +485,15 @@ if __name__ == "__main__":
 2. **预期量化验证**：对 64 卡训 70B，计算器应自动排除会 OOM 的纯 DDP 方案，并把 `TP=8, PP=2/4, DP=4/2 + ZeRO-1`（或 `TP=8, PP=1, HSDP/FSDP`）排在综合 MFU 最前列（理论 MFU $\sim 45\% \sim 55\%$）。
 3. **常见踩坑点**：计算跨机 DP 梯度 `AllReduce` 带宽时，若同一台 8 卡机器上有 8 个独立 IB 网卡且每张卡只跨机同步自己对应的 TP/PP Rank，可用带宽按单口 IB（$\sim 40\text{ GB/s}$ 有效）计，切勿直接把整机 8 口加总算在单张卡上！
 
+### 进阶挑战（Stretch Challenges）
+
+- **`[S1]` 手写完整 `LayerNorm + SP` 并验证跨 TP 梯度一致**：在 Lab 1 的 4 进程 `gloo` 脚本中接入 `RMSNorm` + SP（`Scatter`/`Gather`）与反向跨 TP 同步 `RMSNorm.weight.grad`，验证连续运行 5 步 `AdamW` 后，4 个进程权重与单卡基准误差 `< 1e-5`。
+- **`[S2]` 1F1B vs Interleaved 1F1B vs ZeroBubble 甘特图仿真器**：写一个 80 行 Python 离散时间拍模拟器，输出 `p=4, m=16` 下三种调度的 ASCII/图表甘特图、每个 Stage 在每拍持有的最大激活份数与精确气泡率。
+- **`[S3]` 实现反向 $dX$ 通信与 $dW$ 计算重叠演示**：改写 `MegatronTPMLP` 的自定义 `autograd.Function`，在 `ColumnParallel` 反向先算 $dX_{\text{local}}$ 立刻发射 `dist.all_reduce(..., async_op=True)`，再算 $dW_1 = X^\top dY$ 后 `handle.wait()`，验证梯度精度丝毫不变。
+
 ## 7. 过关自检题（含折叠参考要点）
 
-1. **请一步步描述 $N$ 卡 Ring-AllReduce 的两阶段数据流，并推导为何每张卡总发送字节数恒为 $2 \cdot \frac{N-1}{N} \cdot \Psi$；当集群扩大到 1024 卡时 Ring-AllReduce 会暴露什么问题？**
+1. **`[L1]` 请一步步描述 $N$ 卡 Ring-AllReduce 的两阶段数据流，并推导为何每张卡总发送字节数恒为 $2 \cdot \frac{N-1}{N} \cdot \Psi$；当集群扩大到 1024 卡时 Ring-AllReduce 会暴露什么问题？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -387,7 +505,7 @@ if __name__ == "__main__":
 
 </details>
 
-2. **为什么 Megatron-LM 的 MLP 必须是“第一层列切 + 第二层行切”，而不能反过来？开启 Sequence Parallelism（SP）后，通信量是增加了还是减少了？**
+2. **`[L1]` 为什么 Megatron-LM 的 MLP 必须是“第一层列切 + 第二层行切”，而不能反过来？开启 Sequence Parallelism（SP）后，通信量是增加了还是减少了？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -396,7 +514,7 @@ if __name__ == "__main__":
 
 </details>
 
-3. **1F1B 流水线调度相比 GPipe，理论气泡率一样吗？它到底优化了什么核心指标？Interleaved 1F1B 又是用什么代价把气泡压低 $v$ 倍的？**
+3. **`[L2]` 1F1B 流水线调度相比 GPipe，理论气泡率一样吗？它到底优化了什么核心指标？Interleaved 1F1B 又是用什么代价把气泡压低 $v$ 倍的？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -406,7 +524,7 @@ if __name__ == "__main__":
 
 </details>
 
-4. **给定 64 张 80GB H100（8 机 × 8 卡，机内 NVLink 900 GB/s，机间单口 IB 50 GB/s）训练 70B Dense 模型（BF16 + AdamW），你会如何设计 `(TP, PP, DP, ZeRO)` 并给出每一步的量化理由？**
+4. **`[L2]` 给定 64 张 80GB H100（8 机 × 8 卡，机内 NVLink 900 GB/s，机间单口 IB 50 GB/s）训练 70B Dense 模型（BF16 + AdamW），你会如何设计 `(TP, PP, DP, ZeRO)` 并给出每一步的量化理由？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -415,5 +533,52 @@ if __name__ == "__main__":
 - **第 2 步（定 PP 与 DP + ZeRO-1）**：剩余维度为 8 台机器，有两种顶级方案：
   - **方案 A（推荐经典 Megatron）：`TP=8, PP=4, DP=2`（开启 Interleaved 1F1B $v=2$ + ZeRO-1）** —— 每卡权重+梯度仅 $\frac{4\Psi}{32} \approx 8.75\text{ GB}$，优化器状态经 DP=2 ZeRO-1 切分后仅 $\frac{12\Psi}{64} \approx 13.1\text{ GB}$，静态合计仅 **~22 GB/卡**，留出近 58 GB 给大序列激活！取 $m \ge 32$ 时 Interleaved 气泡仅 $\frac{3}{64+3} \approx 4.5\%$，且跨机只有轻量 P2P 和低频 DP 通信。
   - **方案 B（纯 FSDP2 / ZeRO-3 风格）：`TP=8, PP=1, DP=8 + ZeRO-2/3`** —— 0 流水线气泡，每卡静态状态 $1120 / 64 = 17.5\text{ GB}$，但跨机需承担频繁的参数 `AllGather`（若 Global Batch 够大、序列够长、每层计算能完全掩盖跨机 IB 通信，亦是非常简洁的高 MFU 方案）。
+
+</details>
+
+5. **`[L2]` 请用公式证明：为什么跨机开 `TP = 16` 哪怕把 Micro-batch Size 和序列长度放大 10 倍，也绝对无法像 FSDP 那样隐藏通信开销？**
+
+<details><summary>参考思路与定量要点</summary>
+
+- 对单层 SwiGLU MLP，每卡前向计算量 $F_{\text{TP}} = \frac{6 b s h d_{\text{ff}}}{t}$，单卡 TP 通信量 $V_{\text{TP}} \approx 4 b s h$ Bytes（BF16）；
+- 通信耗时 $\le$ 计算耗时等价于：
+
+  $$
+  \frac{4 b s h}{W_{\text{link}}} \le \frac{6 b s h d_{\text{ff}}}{t \cdot C_{\text{gpu}}} \;\Longleftrightarrow\; t \le \frac{1.5 \cdot d_{\text{ff}}}{C_{\text{gpu}} / W_{\text{link}}}
+  $$
+
+- **$b$ 和 $s$ 在分子分母彻底约掉！** 物理直觉是：你把输入 Batch 放大 10 倍，矩阵乘计算量确实放大 10 倍，但跨 TP 卡需要归约的中间激活 $b s h$ 也严格同步放大 10 倍，计算通信比纹丝不动。在 400G IB（$45\text{ GB/s}$）配 H100（$500\text{ TFLOPS}$）下，$t_{\max} \approx 3.8$，跨机开 `TP=16` 注定被网络锁死。
+
+</details>
+
+6. **`[L3]` Megatron-LM 在 `ColumnParallelLinear` 反向传播中是如何白嫖隐藏一半 TP 通信的？ZeroBubble 流水线又是靠什么核心拆解把 PP 气泡逼近 0% 的？**
+
+<details><summary>参考思路与定量要点</summary>
+
+- **Megatron 反向 $dX$ 通信与 $dW$ GEMM 重叠**：`ColumnParallelLinear` 反向包含两个完全独立的矩阵乘——输入梯度 $dX_{\text{local}} = dY \cdot W_i^\top$（下游前一层急着要它，且必须跨 TP `AllReduce/ReduceScatter`）和权重梯度 $dW_i = X^\top \cdot dY$（纯本地计算，只需步末优化器用）。Megatron 故意**先算 $dX_{\text{local}}$**，立刻以 `async_op=True` 发起异步跨卡归约，马上在同一拍启动本地 $dW_i$ GEMM，等 $dW_i$ 算完再 `wait()`，把反向一半 TP 通信无缝隐藏！
+- **ZeroBubble 流水线的 $B / W$ 拆解**：同理，整条流水线的反向传播也被拆成两个独立块——**输入梯度 $B$**（处于跨 Stage 关键路径，前一个 Stage 必须等 $B$ 才能继续反向）和**权重梯度 $W$**（不依赖后续 Stage，随时可推迟执行！）。调度器优先连续推 $F$ 与 $B$ 消除关键路径空等，再把积攒的 $W$ 块精准填进原本的流水线尾部气泡（Cooldown/Warmup 空隙），将气泡率硬压至接近 0%（代价是略微多暂存部分激活直到 $W$ 算完）。
+
+</details>
+
+7. **`[Staff]` 集群架构与排障三连追问：你要在 512 张 80 GB H100（64 机 × 8 卡，机内 NVLink 450 GB/s，每机 8×400G IB 有效 45 GB/s/NIC）上预训练一个 175B Dense 模型（$L=96, h=12288, s=8192$，Global Batch = 512 条 = 4.19M Tokens），请回答三连追问：**
+   - **追问 A（最优 3D 并行切分设计）**：给出你的 `(TP, SP, PP, v, DP, ZeRO)` 与跨 PP 切片 P2P 优化方案，精确核算单卡静态显存、微批数 $m$ 与理论气泡率。
+   - **追问 B（实测 MFU 从预期 50% 掉到 31% 的排查思路）**：集群跑起来后没有 OOM，但 MFU 只有 31%。列出你用 `nsys` 与 NCCL 日志最先排查的 4 个高发元凶（涵盖通信、负载不均、气泡、重计算）。
+   - **追问 C（跨节点 P2P 流量砍 8 倍秘技）**：在 `TP=8 + SP, PP=8` 跨机传激活时，如果 8 张 TP 卡各自都向下一 Stage 发完整激活会发生什么浪费？Megatron SC 2021 的 Scatter/Gather P2P 优化怎么一行省下 87.5% 跨机 IB 流量？
+
+<details><summary>Staff 级三连参考架构要点</summary>
+
+- **追问 A（512 卡 175B 精确方案）**：
+  - 总静态显存 $16\Psi = 2,800\text{ GB}$；
+  - 选定 **`TP = 8 + SP`**（机内 NVLink）× **`PP = 8`**（跨 8 台机，开启 **Interleaved 1F1B $v=2$ 或 $3$**，且首尾 Stage 少排 2 层做 `[10, 12, ..., 12, 10]` 平衡词表）× **`DP = 8` + `ZeRO-1 (DistributedOptimizer)`**（总计 $8\times 8\times 8 = 512$ 卡）；
+  - 单卡静态显存：权重+梯度 $= 4 \times 175 / 64 = \mathbf{10.94\text{ GB}}$，优化器 $= 12 \times 175 / 512 = \mathbf{4.10\text{ GB}}$，合计仅 **$15.04\text{ GB/卡}$**！
+  - 微批数 $m = 512 / (DP=8 \times b=1) = \mathbf{64}$；开启 Interleaved $v=2$ 后，理论流水线气泡仅为 $\frac{8-1}{2\times 64 + 8 - 1} = \mathbf{5.19\%}$！
+- **追问 B（31% MFU 四大高发元凶分诊）**：
+  1. **误开 Full Checkpointing**：单卡静态才 15 GB，若盲开全重计算白白多算 33% FLOPs 直接把 MFU 从 48% 压到 36%；
+  2. **NCCL 退化或网络丢包/PFC 风暴**：查 `NCCL_DEBUG=INFO` 是否误走 PCIe/Socket 而非 GPUDirect RDMA，或存在单台掉速 Straggler 慢卡拖累全部 512 卡的步末 `AllReduce`；
+  3. **首尾 PP Stage 配层失衡 / 气泡暴露**：96 层均分 12 层导致首尾加了大词表比中间慢 25%，全部中间 6 个 Stage 每拍都在干等首尾 Stage；
+  4. **未开通信重叠或小桶通信**：检查 `--overlap-grad-reduce`、`--overlap-param-gather`、`--tp-comm-overlap` 是否打开，避免 DP 与 TP 通信串行暴露。
+- **追问 C（跨 PP Stage 切片 P2P 省 87.5% 跨机 IB 流量）**：
+  - 在纯 TP（无 SP）中，同一节点的 8 张 TP 卡持有**完全一模一样**的 Layer 出口残差激活 $X \in \mathbb{R}^{b \times s \times h}$；若 8 张卡各自通过 IB 传给下一节点，同一份数据跨机重复发了 8 遍！
+  - 开启 **SP + Scatter/Gather P2P** 后，每张 TP 卡本来就只持有 $s/8$ 长度的序列切片（大小缩小 $8\times$！），跨机 IB 每张卡仅点对点发送自己那 $1/8$ 切片给下一 Stage 对应 Rank（总跨机 IB 流量直接砍掉 **87.5% / $8\times$**！），到达下一节点后再用机内超快 $450\text{ GB/s}$ NVLink `AllGather` 拼齐进 ColumnParallel——完美契合机内机间带宽剪刀差！
 
 </details>

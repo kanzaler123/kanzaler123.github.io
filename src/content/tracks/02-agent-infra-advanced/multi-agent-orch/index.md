@@ -50,6 +50,14 @@ asyncio.run(main())
   2. **全局背压与预算池（Semaphore & Budget Pool）**：限制同时在飞请求数并原子扣减共享 Token 预算，防 429 限流与费用雪崩。
   3. **部分失败容错（Partial-Failure Quorum）**：单分支超时或抛错只标记该分支失败，绝不连坐作废其余健康分支。
 
+### 0.4 初学者最易踩中的 3 个认知误区（Myth vs Reality）
+
+| 常见误区（Myth） | 生产真相（Reality） | 忽视它的直接后果 |
+| :--- | :--- | :--- |
+| **误区 1**：“多 Agent 就是给 LLM 起‘产品经理 / 架构师 / 测试’几个角色人设，让他们在同一个群聊上下文里互相发言讨论。” | 在共享上下文里让多个角色寒暄不仅不增智，反而白白放大 3–5× Token 并制造角色幻觉互吹。多 Agent 唯一成立的三大硬理由是：**并行压低墙钟延迟、物理隔离上下文防 Context Rot、按难度分层路由异构模型/权限**。 | 简单单文件改 Bug 任务花掉 10 倍费用、拖慢 4 倍时间，准确率反而比单个强模型还低。 |
+| **误区 2**：“把 20 个子任务直接扔进 `asyncio.gather(*[worker(t) for t in tasks])` 就完事了，Python 异步天然高并发。” | 无 `Semaphore` 限流的扇出会在 100 ms 内同时击穿上游 RPM/TPM 触发全线 `429` 重试风暴；而默认的 `return_exceptions=False` 会因为 **1 个分支超时报错连坐作废其余 19 个已经花钱跑完的结果**！ | 上游限流雪崩、单次请求烧穿单日配额，或者 19 个分支白跑完却因最后 1 个慢分支超时全盘失败。 |
+| **误区 3**：“怕子 Agent 不懂背景，把 Supervisor 已经攒了 30K Token 的完整对话历史全量复制一份传给每个 Worker。” | 把 30K 脏历史复制给 6 个 Worker 等于瞬间凭空多出 180K 输入 Token，彻底毁掉上下文隔离的初衷，还会把主控早期的无关报错传染给所有子分支。向下只传极简结构化 **`TaskBrief`**，向上只回传 **`Summary + Artifact URI`**！ | 单次多 Agent 调用输入量飙破 500K Token，不仅账单暴涨 6×，而且所有子分支被无关噪音带偏。 |
+
 ## 1. 为什么必须解决它？（第一性原理与真实痛点）
 
 随着深度研究（Deep Research）与大型代码库重构任务普及，单 Agent 串行循环会撞上三堵硬墙：
@@ -108,6 +116,95 @@ Anthropic 在 *How we built our multi-agent research system* 中指出，多 Age
 
 - **Token 膨胀现实**：Anthropic 实测多 Agent 系统总 Token 消耗通常是单 Agent 的 **3~15 倍**（重复的系统提示词、工具定义、协调开销与探索冗余）。只有在**任务高度可并行拆解**、**单上下文装不下所需信息量**、或**终端用户对墙钟延迟/召回率极端敏感**时，多 Agent 才划算；对于紧密耦合的顺序推理（如修改强依赖的同一段核心算法），单 Agent 往往更便宜也更准确。
 - **防御死循环的三道闸门**：全局最大跳数 `max_hops`、单分支 `max_steps`、以及相同工具参数的重复调用检测（Loop Breaker）。
+
+---
+
+### 2.5 全过程数值推演（Worked Numerical Walkthrough：6 仓库深度调研的延迟 × Token × 费用 × Quorum 账本）
+
+假设任务为“深度剖析 6 个开源 AI Infra 仓库的调度器实现并产出对比报告”（每仓库需 8 步搜索/读源码，每步 3 s，单仓局部工作上下文 12K tokens，最终浓缩为 1K 摘要 + Artifact 句柄）。我们对比三种真实落地架构：
+
+| 指标维度 | 方案 A：单强模型串行 (`Opus`, \$15/1M in, \$75/1M out) | 方案 B：无治理 6-Worker 同模型扇出（全用 `Opus`、未做前缀复用） | **方案 C（生产最优）：Lead `Opus` + 6×`Sonnet` Worker (`$3/1M in`, `Sem=4`, 共享 4K 前缀, `Quorum=5/6`)** |
+| :--- | :---: | :---: | :---: |
+| **端到端墙钟时间** | $6 \times 24\text{s} + 12\text{s} = \mathbf{156\text{ s}}$ | $\max(24\text{s}..30\text{s}) + 16\text{s} = 46\text{ s}$（若 1 路卡死 120s 则拖垮至 136s） | `Sem=4` 两波并发 $\approx 36\text{s} + 10\text{s 规划/汇总} = \mathbf{46\text{ s}}$（**加速 3.4×**；慢分支 30s 熔断降级交付 5/6） |
+| **单次请求峰值上下文** | **92,000 tokens**（严重 Context Rot！） | 每 Worker 仅 `14,000 tokens` | 每 Worker 仅 **`14,000 tokens`**，Supervisor 仅 **`11,000 tokens`**（全程处于最佳注意力甜点区） |
+| **累计总输入 Token** | `480K`（含早期噪音重复发送） | `1,120K`（重复 Prefill 静态前缀 2.3× 膨胀） | Worker 合计 `960K`（78% 命中 Prefix Cache → 等效计费 `290K`）+ Lead `32K` |
+| **估算总美元费用** | **\$7.65**（高价强模型全包脏活） | **\$17.80**（多 Agent 费用翻倍反模式！） | Worker `$0.98` + Lead `$0.72` = **\$1.70**（**既比单强模型快 3.4×，又便宜 4.5×！**） |
+
+> **关键经济学洞见**：多 Agent 并不是注定更贵——当且仅当你把「**异构模型路由**（强模型当 Lead 规划汇总 + 便宜快模型当并行 Worker 翻文档）+ **Prefix Cache 共享** + **Artifact 句柄压缩回传**」三者组合起来时，才能同时打穿延迟、上下文注意力退化与美元账单三重天花板！
+
+#### 原子共享预算池的 `Reserve -> Settle/Refund` 并发账本推演
+设全局 `token_budget = 6,000`，3 个 Worker 在 $t=0$ 同时申请调用 LLM（每次预估上限 `est = 2,500`）：
+1. Worker 1 获取锁：`reserved = 0 + 2500 <= 6000` → **批准**（剩余可用 `3,500`）；
+2. Worker 2 获取锁：`reserved = 2500 + 2500 = 5000 <= 6000` → **批准**（剩余可用 `1,000`）；
+3. Worker 3 获取锁：`reserved = 5000 + 2500 = 7500 > 6000` → **拒绝/降级排队**（避免 3 个并发同时透支到 7,500！）；
+4. Worker 1 实际返回仅消耗 `actual = 1,100` → 结算退还差额 `1,400`，可用预算立即回升至 `2,400`，安全释放给后续步！
+
+---
+
+### 2.6 生产架构选型决策树与定量对比
+
+```mermaid
+flowchart TD
+    Start["判断是否需要引入多 Agent 异步编排"] --> Q1{"子任务之间是否强状态耦合（例如反复修改同一个核心算法文件）？"}
+    Q1 -->|"是（强串行耦合）"| S_Single["坚决用单 Agent（更便宜、零协调失真、代码上下文连贯）"]
+    Q1 -->|"否（可正交拆解）"| Q2{"核心瓶颈是广度信息检索/多模块并行分析，还是固定阶段流水线？"}
+    Q2 -->|"固定阶段流水线（Plan -> Code -> Verify）"| S_Pipe["拓扑 A：确定性 Pipeline（阶段间加 Schema 与单测硬门禁）"]
+    Q2 -->|"广度调研 / 批量审查 / 多源核查"| Q3{"并发分支数是否在运行期动态决定？"}
+    Q3 -->|"是（动态子主题）"| S_Sup["拓扑 B（生产首选）：Supervisor-Worker 动态 Fan-Out/Fan-In + Semaphore + Shared Budget + Quorum"]
+    Q3 -->|"固定多领域专家路由（客服/工单分诊）"| S_Hand["拓扑 C：Handoff 显式移交（必须强绑全局 max_hops<=4 防 A<->B 乒乓死循环）"]
+    S_Sup --> Opt["推理层协同：共享前缀对齐 + 异构模型分层路由 (Lead 强 / Worker 轻) + Artifact URI 回传"]
+```
+
+---
+
+### 2.7 真实生产事故现场与排障诊断手册（War Stories & Debugging Playbook）
+
+#### 事故 1：允许 Worker 动态派生子 Worker 却忘记锁 `max_depth`，爆发 `Sub-Agent Fork Bomb` 2 分钟烧穿 \$120
+
+- **① 事故现象与真实日志**：
+  某深度研究平台把 `spawn_subagent` 工具直接注册进了所有 Agent 的通用工具列表。一个用户提交了开放式调研问题“分析全球 Top 50 芯片公司财报”，系统在 110 秒内疯狂指数派生出 63 个活跃子 Agent，瞬间触发上游 `429` 与费用告警：
+  ```text
+  [ORCH 10:14:02] depth=0 lead spawned 5 workers -> depth=1 each spawned 3..4 sub-workers -> depth=2 spawned 38!
+  [RATE LIMIT] 429 Too Many Requests x 148 | retry storm saturated event loop!
+  [BILLING P0] run_id=res_991a burned 41.2M tokens ($123.60) in 112 seconds before manual kill!
+  ```
+- **② 底层根因链**：
+  1. 子 Agent 拿到的 Tool Schema 列表里仍然包含 `spawn_subagent`，且未传递不可篡改的 `depth` 与全局 `remaining_spawn_quota`；
+  2. 每个子 Agent 的预算只做了“单分支 `max_steps=8`”检查，没有跨协程共享的原子全局预算池，导致 $5 \times 4 \times 3 = 60$ 个分支合法合规地集体烧穿总账单。
+- **③ 一线诊断脚本（从轨迹检测派生树深度与扇出放大系数）**：
+  ```python
+  def audit_spawn_tree(spans: list[dict], max_allowed_depth: int = 1, max_total_workers: int = 10) -> None:
+      depths = [s.get("depth", 0) for s in spans if s.get("kind") == "subagent_spawn"]
+      if depths and (max(depths) > max_allowed_depth or len(depths) > max_total_workers):
+          raise AssertionError(f"FORK_BOMB: max_depth={max(depths)}, total_spawns={len(depths)}")
+  ```
+- **④ 生产修复与防回归 CI 门禁**：
+  1. **硬物理裁除工具**：当 `depth >= max_depth`（生产绝大多数场景设 `max_depth = 1`）时，在编译器生成工具列表阶段**直接把 `spawn_subagent` 从子 Agent 的 `tools[]` 中彻底删掉**——连提都不要提！
+  2. **全局原子预算池 + 派生上限**：强制绑定全局 `SharedBudgetPool`（`Reserve -> Refund`）与 `max_total_workers` 计数器，一旦任一上限触发立刻向 `asyncio.TaskGroup` 广播取消所有在途子协程。
+
+#### 事故 2：Supervisor 持有全局 `Semaphore` 期间 `await` 子 Agent 完成，引发经典并发死锁 + 裸 `gather` 连坐作废
+
+- **① 事故现象与真实日志**：
+  某团队将全局 `llm_sem = asyncio.Semaphore(4)` 同时用于限制“活跃 Agent 数”和“LLM 请求数”。当 4 个并发任务都进入 Supervisor 阶段、各自占着 1 个 `sem` 槽位再去 `await` 子 Worker 申请同一个 `sem` 时，整个服务在 5 分钟内彻底卡死（CPU 0%、请求全部超时）：
+  ```text
+  [DEADLOCK] Active supervisors holding sem=4/4 -> waiting on 12 child workers -> all 12 workers blocked on sem.acquire()!
+  [GATHER ABORT] Task #3 timed out -> bare asyncio.gather() cancelled & discarded 4 already-finished branches ($0.45 wasted)!
+  ```
+- **② 底层根因链**：
+  1. **锁重入分层违规**：父任务持有一把不可重入且总容量受限的信号量去等待同样需要获取这把信号量的子任务，构成教科书级循环等待死锁；
+  2. **缺乏部分失败隔离**：主干直接用了 `asyncio.gather(..., return_exceptions=False)`，导致单分支超时异常立刻炸毁其余健康分支的已付费结果。
+- **③ 生产修复与防回归 CI 门禁**：
+  1. **`Semaphore` 只包裹最底层的单次原子 I/O 调用**（如单次 `_mock_llm_call` 的 HTTP 请求），绝不包裹跨步编排器或父等待子的整段生命周期；
+  2. 所有扇出分支统一封装 `try / asyncio.timeout` 转为结构化 `ArtifactResult(ok=False, error=...)`，通过 `Quorum`（如 $\ge 60\%$）实现单分支降级收敛，并在 CI 中用 `max_concurrency=2` + `4` 个并发父任务做防死锁压测！
+
+#### 事故 3：“传话筒失真（Telephone Game）”——三级自然语言转述把精确代码行号和报错堆栈磨成幻觉
+
+- **① 事故现象与真实日志**：
+  某代码审计多 Agent 系统采用 `SearchWorker -> SummarizerWorker -> LeadAgent` 三跳文本接力。最终报告精准写着“建议修改 `auth/jwt.py:L88` 的签名校验”，研发打开一看第 88 行是个空注释，真正的漏洞在 `auth/verify.py:L142`！
+- **② 底层根因链**：每一跳 LLM 摘要都会对低频高熵符号（精确路径、行号、SHA 哈希、错误码、数字边界）产生信息熵损耗和重述漂移，经过两轮转述后细节保真度跌破 60%。
+- **③ 生产修复与防回归 CI 门禁**：
+  1. **扁平化 + Artifact 句柄直达**：取消无意义的中间转述层，Worker 将原始搜索命中/日志落盘至 `artifact_store` 并返回强 Schema JSON（含 `file_path`、`line_range`、`exact_quote`、`artifact_ref`）；
+  2. **终态证据引用校验（Citation Verifier）**：在 Supervisor 输出最终报告前，用确定性脚本校验报告引用的每个 `file:line` 与 `artifact_ref` 均真实存在于原始 Artifact 中，杜绝编造引用。
 
 ## 3. 工程实战与最小可运行代码
 
@@ -259,6 +356,24 @@ if __name__ == "__main__":
     asyncio.run(main())
 ```
 
+#### 预期定量压测基线表（Expected Quantitative Verification Output）
+
+| 压测维度（5 路扇出，`Sem=3`, `Quorum=0.6`） | 裸 `asyncio.gather` 反模式 | 本节 `MultiAgentOrchestrator` 实测预期 |
+| :--- | :--- | :--- |
+| **故障分支（`sub-slow` 5s 超时 + `sub-flaky` 503）** | 整体抛 `RuntimeError`，**3 个健康分支全部作废** | 精准隔离 2 个失败分支，`succeeded=3/5 (60% >= Quorum)`，**降级成功 `COMPLETED`** |
+| **总墙钟延迟** | 卡死至 `5.0 s`（或异常中断） | 受 `sub-slow` `timeout_s=1.0s` 截断，总耗时约 **`1.05–1.55 s`** |
+| **全局并发与预算不变量** | 无上限并发 + 费用透支 | 在飞调用严格 `<= 3`，`total_tokens <= 8000`，主控仅收 3 条精炼摘要 + `artifact://` 句柄 |
+
+#### 多 Agent 异步编排上线 8 项核对清单
+- [ ] 是否已确认任务确实可正交并行或超单窗注意力甜点区，而非强耦合顺序任务硬上多 Agent？
+- [ ] 全局 `asyncio.Semaphore` 是否仅包裹最底层的单次 LLM/工具调用，严禁父任务持锁等待子任务造成死锁？
+- [ ] 是否部署了跨协程原子共享预算池（`Reserve -> Settle/Refund`），避免并发分支集体透支总费用？
+- [ ] 子 Agent 到达 `max_depth`（通常 `1`）时是否从工具列表物理移除 `spawn_subagent`，彻底封死 Fork Bomb？
+- [ ] 向下传参是否只传精简 `TaskBrief`、向上回传是否走 `Summary + Artifact URI` 以防主控 Context Rot 与传话筒失真？
+- [ ] 每个分支是否包裹独立 `asyncio.timeout` 与异常捕获转为 `ArtifactResult(ok=False)`，并配置 `Quorum` 降级收敛？
+- [ ] 并发子 Worker 是否共享完全一致的静态 System/背景前缀以触发推理引擎 Prefix Cache（Parrot / RadixAttention）？
+- [ ] 是否通过 `contextvars` 将父 Span 上下文正确传播到并发协程，以便在 OTel 瀑布图中一眼定位尾延迟木桶分支？
+
 ## 4. 融通精讲：开源书 × 公开课 × 标杆源码 × 论文合流
 
 ### 4.1 多源知识融通（统一视角与关键洞察）
@@ -339,13 +454,16 @@ if __name__ == "__main__":
 | 顶会论文 & 源码 | Parrot (OSDI 2024) · `microsoft/ParrotServe` | `SemanticVariable` / `pfunc`、`ServeCore` DAG 关键路径调度与 Two-Phase Attention 共享前缀优化 | [`microsoft/ParrotServe`](https://github.com/microsoft/ParrotServe) · [OSDI '24 Paper](https://www.usenix.org/conference/osdi24/presentation/lin-chaofan) |
 
 ## 5. 知识掌握清单
-- [ ] 清晰对比 Supervisor-Worker、Fan-Out/Fan-In、Pipeline、Handoff 四种拓扑的控制流与适用边界
-- [ ] 能从注意力稀释与 Token 经济学出发，论证子 Agent 独立上下文 + `TaskBrief -> ArtifactResult` 契约的必要性
-- [ ] 掌握全局 `asyncio.Semaphore` + 共享原子费用/Token 预算池的并发背压实现，防止 429 雪崩与费用失控
-- [ ] 能设计单分支 Deadline、异常隔离与 Quorum 部分失败降级策略，避免同步扇入的木桶效应
-- [ ] 识别并拦截多 Agent 反模式：无限递归派生（Sub-agent Fork Bomb）、A↔B 乒乓死循环、传话筒信息失真
-- [ ] 能量化评估同一任务下「单 Agent 串行」与「多 Agent 并行」的墙钟延迟、总 Token 成本与质量收益比
-- [ ] 理解如何将多 Agent 的每个子分支与第 1 节的 Durable Execution 结合，做到某分支失败后仅重跑失败分支
+- [ ] **[L1]** 清晰对比 Supervisor-Worker、Fan-Out/Fan-In、Pipeline、Handoff 四种拓扑的控制流与适用边界
+- [ ] **[L1]** 能从注意力稀释与 Token 经济学出发，论证子 Agent 独立上下文 + `TaskBrief -> ArtifactResult` 契约的必要性
+- [ ] **[L1]** 能手算单 Agent 串行 vs 异构模型（强 Lead + 轻 Worker）+ Prefix 共享多 Agent 的墙钟延迟与总美元费用对比
+- [ ] **[L2]** 掌握全局 `asyncio.Semaphore`（仅锁底层单次 I/O 防死锁）+ 共享原子预算池（`Reserve -> Refund`）的并发背压实现
+- [ ] **[L2]** 能设计单分支 Deadline、异常隔离与 `Quorum` 部分失败降级策略，避免裸 `gather` 连坐与同步扇入木桶效应
+- [ ] **[L2]** 识别并从运行时层面彻底封死三大反模式：无限递归派生（Fork Bomb）、A↔B 乒乓死循环、传话筒信息失真
+- [ ] **[L2]** 理解 LangGraph `Send` API 动态扇出、`Annotated` Reducer 无冲突 Fan-In 与 OpenHands `AgentDelegateAction` 沙箱一致性权衡
+- [ ] **[L3]** 理解 `ParrotServe`（OSDI '24）如何通过 `SemanticVariable` 与 Two-Phase Attention 打通应用 DAG 与推理层共享前缀调度
+- [ ] **[L3]** 能结合 Durable Execution 实现分支级增量检查点，做到 5 个并发 Worker 中 1 个失败后仅定向重跑该失败分支
+- [ ] **[L3]** 能在真实业务中给出“单 Agent vs 多 Agent”的量化临界决策模型，并用 OTel 瀑布图诊断扇入尾延迟长尾分支
 
 ## 6. 本地动手 Lab
 > **Kata 快速开练（红→绿 TDD）**：打开 `./labs/exercise.py` 补全 `# TODO(Kata)`，运行 `python scripts/run-labs.py --node multi-agent-orch` 验证（参考实现 `--mode solution --no-record`，故障演练 `--mode bugs`）。
@@ -359,6 +477,11 @@ if __name__ == "__main__":
 1. 设计同一组 5 个多源信息综合任务，分别用「单 Agent 串行执行」和「Supervisor + 3 并发 Worker」各跑 3 次，记录到 `./labs/orch_benchmark.md`。
 2. **输出核心指标对照表**：端到端墙钟时间（P50/P95）、总 Input/Output Token 消耗、Peak 上下文长度（最大单次请求 Input Tokens）以及人工盲评输出完整性。
 3. **验证预期**：验证 3-Worker 架构下墙钟时间显著缩短（通常 1.8x~2.8x 加速）、单次请求峰值上下文明显更低，同时定量观察总 Token 膨胀倍数并给出“何时该退回单 Agent”的工程判定阈值。
+
+### Stretch Challenges（分布式多 Agent 进阶挑战）
+1. **Challenge 1 · `Reserve -> Commit/Refund` 两阶段预算池 + 全员紧急取消**：将第 3 节的 `SharedBudgetPool` 升级为预扣+实扣退还模式，并在全局预算触顶时通过 `asyncio.Event` 立即取消所有在途低优分支、释放信号量，压测 20 并发零超支（`actual_used <= max_tokens` 恒成立）。
+2. **Challenge 2 · Critical-Path First（关键路径优先）DAG 调度器**：模拟 4 个并发的多 Agent Workflow 共享 1 个 GPU 推理队列（容量 2），对比 FCFS 队列与按“作业剩余关键路径最短优先（SRPT / Parrot 思想）”调度的平均作业完成时间（JCT）与 P99 尾延迟。
+3. **Challenge 3 · 共享静态前缀的多 Worker 推理加速实测**：对接本地单卡 vLLM/SGLang，向 6 个并发 Worker 注入完全一致的 4K 静态背景文档前缀 vs 每 Worker 头部塞不同随机 `worker_id`，实测两种编排写法的 KV Prefix Cache 命中率与总墙钟加速比。
 
 ## 7. 过关自检题（含折叠参考要点）
 
@@ -400,5 +523,47 @@ if __name__ == "__main__":
 
 - **生产事故（Sub-agent Fork Bomb）**：模型把一个模糊任务不断“拆小再委派”，呈指数级派生出几十上百个子 Agent，瞬间打穿 API 速率限制、内存与账单上限。
 - **运行时硬约束**：① 在执行上下文中传递不可篡改的 `depth` 与全局 `remaining_subagents` 计数器，达到 `max_depth`（通常为 1~2）时从工具列表中**彻底移除**派生工具；② 所有层级的 Worker 强制共享同一个全局 `Semaphore`、总费用池和总任务 Deadline（由根 Context 向下传播）。
+
+</details>
+
+5. **【L2 · 分布式状态合并】在 LangGraph 或自研 Fan-Out / Fan-In 编排器中，当 5 个并发 Worker 同时向主图状态写入结果时，为什么普通覆写字段（`LastValue`）必然触发写冲突或丢数据？标准解法是什么？**
+
+<details>
+<summary>参考思路与关键要点</summary>
+
+- **写冲突根因**：同一 Superstep 中 5 个并发分支各自产出结果并同时提交回主状态，若目标键采用“最后写入覆盖”语义，引擎无法确定先后顺序（会产生竞态丢数据，LangGraph 直接抛 `InvalidUpdateError`）。
+- **无锁确定性解法**：将汇合字段声明为满足结合律的 **Reducer（归约器）**（如 `Annotated[list[ArtifactResult], operator.add]` 或按 `subtask_id` 键归并的字典 Reducer），引擎在 Barrier 屏障处按确定性任务编号顺序归约合并，保证多次重放结果位级一致。
+
+</details>
+
+6. **【L2/L3 · 跨层推理协同】有 8 个并发子 Agent 需要基于同一份 12,000 Token 的公司架构白皮书，各自并行排查 8 个不同模块。请计算在朴素独立请求 vs Parrot/SGLang 共享前缀调度下，Prefill Token 总量与 KV Cache 显存占用的精确倍数差距。**
+
+<details>
+<summary>参考思路与精确计算</summary>
+
+- 设每子 Agent 私有任务指令与输出占 `1,000` tokens（共享前缀 $L_{\text{shared}} = 12,000$，私有 $L_{\text{priv}} = 1,000$，$B = 8$）：
+  - **朴素方式（随机路由或前缀头部插入不同 `worker_id`）**：Prefill 计算量 $= 8 \times (12,000 + 1,000) = \mathbf{104,000}$ tokens；KV 显存占用同样为 **104,000 tokens**；
+  - **共享前缀对齐 + Prefix-Aware 路由（Two-Phase / RadixAttention）**：公共 12K 白皮书仅算 1 次并物理共享 1 份 KV！总 Prefill 降至 $12,000 + 8 \times 1,000 = \mathbf{20,000}$ tokens（**计算量与 TTFT 暴降 5.2×**），KV 显存占用同样从 `104K` 压缩至 **`20K` tokens（省显存 80.8%）**！
+
+</details>
+
+7. **【L3 · Staff 级 3 轮连环架构追问】你要设计一套面向企业级大型代码库的“并行代码重构多 Agent 平台”（单次任务同时审查并修改 12 个微服务目录），面试官连续三轮追问：**
+   - **Turn 1**：如果让 12 个 Coding Worker 并发修改同一个 Git 仓库工作区，会发生什么灾难？你会如何结合沙箱与 Git 机制实现无冲突并行？
+   - **Turn 2**：假设其中 10 个 Worker 在 35 秒内改完并单测全绿，第 11 个 Worker 卡死在死循环、第 12 个 Worker 的修改和第 3 个 Worker 改了同一个公共 Protobuf 接口导致冲突——你的编排器如何处理部分失败与合并冲突？
+   - **Turn 3**：这套平台上线后单任务平均耗时 45 秒、耗费 \$3.20，老板要求下季度把成本砍掉 65% 且把 P95 延迟再降 30%，你会按什么优先级组合哪三板斧？
+
+<details>
+<summary>参考思路与 Staff 级三轮连环应答框架</summary>
+
+- **Turn 1（环境物理隔离 + 独立 Worktree / CoW 沙箱）**：
+  - 绝不可让 12 个 Worker 共享同一份可写目录（否则 `git index.lock` 锁冲突、A 改坏语法把 B 的 `pytest` 全炸红、文件覆写乱成一团）。
+  - **生产解法**：以只读 Base 仓库镜像为基础，为每个 Worker 派生独立的 **CoW 沙箱分支（Git worktree / OverlayFS thin clone）**，每路在各自独立分支上编码并跑完局部单测，向上游只输出 `git diff` 补丁 Artifact URI 与测试报告，由统一的合并阶段串行整合！
+- **Turn 2（分支级 Checkpoint + Quorum + 两阶段验证合并）**：
+  - ① 第 11 个死循环 Worker 由单分支 `timeout` + `StuckDetector` 熔断隔离，其失败状态落盘但不作废已通过单测的 10 份补丁 Artifact（结合 Durable Execution 仅对第 11 路单独重试或降级标注）；
+  - ② 针对第 3 路与第 12 路的公共接口冲突，编排器先在计划期尽量把共享公共契约（Protobuf/Schema）抽为 **Stage 1 前置串行节点** 先锁死契约，再在 **Stage 2 并行扇出** 各业务服务修改；若合并期仍遇 `git apply` 冲突，则由专门的 `ConflictResolver` 节点只拉取冲突文件的 3-way Diff 解决并跑全量集成测试。
+- **Turn 3（65% 降本 + 30% 提速三板斧）**：
+  - ① **异构模型分层（砍 50%+ 成本）**：把 80% 的代码检索、局部单测修复与机械重构交给低价快模型（或自部署 FP8 32B/70B），仅在架构规划、跨服务接口设计与冲突裁决调用旗舰强模型；
+  - ② **跨 Worker 共享前缀路由（砍 20% 成本 + 降 30% TTFT）**：将公共仓库索引、代码规范与 System/Tools 严格静置前缀头部，通过 Prefix-Aware 网关把 12 个同批 Worker 亲和路由至同一推理节点复用 Radix/APC KV Cache；
+  - ③ **早停与关键路径优先调度**：对已达成目标的 Worker 立即提前结束并释放 `Semaphore`，在推理集群按作业剩余关键路径提权，消除木桶尾延迟。
 
 </details>

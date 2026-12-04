@@ -45,6 +45,16 @@ print(f"1024 元素树形归约仅需 {steps} 轮折半合并！")
   2. **Tiling（分块复用）**：先从 HBM 搬一块进 SMEM，再搬一小块进寄存器，把每字节数据榨干几十倍；
   3. **Warp Shuffle**：同 Warp 32 个线程直接隔空互传寄存器数据，绕过 Shared Memory 与同步屏障。
 
+### 0.4 初学者常见误区（Myth vs Reality）
+
+| 常见误区（Myth） | 工程真相（Reality） |
+| :--- | :--- |
+| **误区 1**：只要把矩阵放进 Shared Memory，就一定能跑出接近 cuBLAS 的高算力。 | 仅做 $32\times 32$ SMEM Tiling 只能消除 Global Memory 带宽墙（实测常卡在 **15%–25% cuBLAS**）；不配合 **2D Register Tiling（外积复用）**，内层循环每做 1 条 `FFMA` 仍需发射 2 条 `LDS` 指令，算力会被 SMEM 发射与读延迟彻底卡死。 |
+| **误区 2**：SM Occupancy（活跃 Warp 占用率）必须拉到 100%，Kernel 速度才能达到最快。 | 高性能 GEMM 常常刻意只跑 **25%–50% Occupancy**！因为每个线程保留 100–128 个寄存器做 $8\times 8$ 寄存器外积（高 ILP 指令级并行），单线程内就能发出几十条独立 `FFMA` 隐藏延迟，其收益远超强行压低寄存器数换取 100% Occupancy（反而引发频繁 SMEM 读或寄存器溢出）。 |
+| **误区 3**：在 Ampere/Ada/Hopper 显卡上直接拿手写 FP32 SGEMM 和 PyTorch `A @ B` 比，跑不到 20% 一定是自己写烂了。 | PyTorch 在较新 GPU 上默认可能开启 **TF32 Tensor Core**（`allow_tf32=True`），其理论峰值远超纯 FP32 CUDA Core！公平比对纯 FP32 算子前必须先执行 `torch.backends.cuda.matmul.allow_tf32 = False`（同理 cuBLAS FP32 模式）。 |
+| **误区 4**：在条件分支 `if (row < M)` 里调用 `__syncthreads()` 只要逻辑没错就很安全。 | 致命死锁陷阱！`__syncthreads()` 要求**整个 Thread Block 内所有线程**必须共同抵达同一屏障指令；只要边界块里哪怕 1 个越界线程提前绕过了该分支，整个 Block 就会在硬件上永久挂死（CUDA Hang）。正确写法是把边界判断放在内存读/写处（越界补 `0.0f`），让全部线程无条件走完所有屏障。 |
+| **误区 5**：既然 2D Register Tiling 越大数据复用越高，把微块设到 $T_M=T_N=16$ 就能轻松反超 cuBLAS。 | 单个 CUDA 线程的硬件寄存器硬上限是 **255 个 32-bit 寄存器**；仅 $16\times 16$ 累加器就需 256 个寄存器，直接触发灾难性的 **Register Spilling（溢出到慢速 Local Memory / HBM）**，性能瞬间腰斩甚至暴跌 70%。 |
+
 ## 1. 为什么必须解决它？（第一性原理与真实痛点）
 
 以一块典型的单卡 **RTX 4090**（FP32 峰值 $82.6\text{ TFLOPS}$，GDDR6X 显存带宽 $1.008\text{ TB/s}$）与数据中心 **H100 SXM**（FP32 $67\text{ TFLOPS}$ / BF16 Tensor Core $989\text{ TFLOPS}$，HBM3 $3.35\text{ TB/s}$）为例，计算其 FP32 Roofline 拐点（Ridge Point）：
@@ -141,6 +151,75 @@ $$
 $$
 
 当 $T_M = T_N = 8$ 时，每个线程只需加载 $8+8=16$ 个 `float`，就能连续发射 $64$ 条 `FFMA`，Shared Memory 访存量骤降 **4 倍**，彻底解放 FP32 算力管线（注意每线程寄存器数上限为 255，过大 $T_M, T_N$ 会触发 Register Spilling 溢出到 Local Memory 反而变慢）。
+
+### 2.5 端到端手算案例（Worked Numerical Walkthrough）
+
+以在 **RTX 4090（128 SM，纯 FP32 峰值 $82.6\text{ TFLOPS}$，GDDR6X 带宽 $1008\text{ GB/s}$，每 SM 65,536 个 32-bit 寄存器，每 SM 最多 100 KB SMEM）** 上运行 **$M=N=K=4096$ 纯 FP32 SGEMM** 为例，逐层精算 Roofline 上限、数据复用与 SM 硬件资源账本：
+
+1. **总计算量与硬件 Roofline 屋顶**
+   - 总 FLOPs = $2 M N K = 2 \times 4096^3 = \mathbf{137.44\text{ GFLOPs}}$；
+   - 理论纯 FP32 算力下限：$137.44\text{ GFLOPs} / 82.6\text{ TFLOPS} = \mathbf{1.664\text{ ms}}$；
+   - 算术强度拐点：$\text{AI}_{\text{ridge}} = 82.6 / 1.008 = \mathbf{81.9\text{ FLOPs/Byte}}$。
+
+2. **三级优化的访存量与算术强度跃迁核算**
+   - **V2（仅 Global 合并访存，无 SMEM）**：每线程计算 1 个 $C[i,j]$ 读 $4096$ 个 $A$ 与 $4096$ 个 $B$（$32\text{ KB}$），全矩阵总 Global 读流量高达 $4096^2 \times 32\text{ KB} = \mathbf{536.9\text{ GB}}$！即便 GDDR6X 100% 满载也需 $536.9 / 1008 = \mathbf{532.6\text{ ms}}$（折算仅 $0.26\text{ TFLOPS}$——实际因 L2 缓存命中一部分约跑 $3\text{–}8\text{ TFLOPS}$）。
+   - **V3（$B_M=B_N=B_K=32$ SMEM Tiling）**：Grid 共 $(4096/32)^2 = 16,384$ 个 Block，每个 Block 沿 $K$ 迭代 $128$ 次，每次加载 `As[32][32]` + `Bs[32][32]` = $8\text{ KB}$；全矩阵 Global 流量骤降 $32\times$ 至 **$16.78\text{ GB}$**（$\text{AI}_{\text{gmem}} = 137.44 / 16.78 = \mathbf{8.19\text{ FLOPs/B}}$），但内层每条 `FFMA`（2 FLOPs）仍配 2 条 `LDS.32`（8 B），$\text{AI}_{\text{smem}} = \mathbf{0.25\text{ FLOPs/B}}$，被 SMEM 彻底锁死在 ~14–18 TFLOPS。
+   - **V5/V6（$B_M=B_N=128, B_K=8, T_M=T_N=8$，每 Block $16\times 16 = 256$ 线程 + `float4`）**：
+     - Grid = $(4096/128)^2 = 1,024$ 个 Block（恰为 128 SM 的整数倍 $8\text{ Wave}$，无尾部 Wave Quantization 浪费！）；
+     - 每 Block 每步 $K$-tile 加载 `As[8][128]` + `Bs[8][128]` = $8\text{ KB}$，全矩阵 Global 流量再降 $4\times$ 至 **$4.19\text{ GB}$**（$\text{AI}_{\text{gmem}} = \mathbf{32.8\text{ FLOPs/B}}$，叠加 L2 复用已彻底摆脱 HBM 带宽墙！）；
+     - 寄存器外积复用：每线程每步 `LDS` 读 `regA[8]` + `regB[8]` = $64\text{ B}$，执行 $8 \times 8 = 64$ 条 `FFMA`（$128\text{ FLOPs}$），$\text{AI}_{\text{smem}} = 128 / 64 = \mathbf{2.0\text{ FLOPs/B}}$（直接抬升 **$8\times$**！）。
+
+3. **SM 硬件资源账本与 Occupancy 校验**
+   - **寄存器预算**：每线程 `acc[8][8]`（64）+ `regA[8]`（8）+ `regB[8]`（8）+ 双缓冲预取与索引（~28）$\approx \mathbf{108\text{ regs/thread}}$（远低于 255 上限，**0 字节 Register Spilling**！）；每 Block 需 $256 \times 108 = 27,648\text{ regs}$ $\Rightarrow$ 每 SM 最多常驻 $\lfloor 65536 / 27648 \rfloor = \mathbf{2\text{ Blocks/SM}}$（512 线程/SM，理论 Occupancy = $512 / 1536 = \mathbf{33.3\%}$）；
+   - **SMEM 预算**：双缓冲需 $2 \times 8\text{ KB} = 16\text{ KB/Block}$ $\Rightarrow$ 2 Blocks 仅占 $32\text{ KB} \le 100\text{ KB/SM}$，充裕无瓶颈；
+   - **Bank Conflict 核验**：写入转置后的 `As[8][128]` 若不处理，跨步读写可能撞 Bank；采用 XOR Swizzle（`col' = col ^ row`）或每行 `+4` float Padding（保持 16B 对齐兼容 `float4`），`ncu` 实测 `l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum = 0`，实测冲上 **62–72 TFLOPS（~85%–93% cuBLAS FP32）**！
+
+### 2.6 CUDA 算子与 GEMM 编程路线决策树及权衡矩阵
+
+```mermaid
+flowchart TD
+    START["矩阵乘 / 融合算子开发需求"] --> Q1{"是否为标准稠密 GEMM 或常见融合 (GEMM+Bias+GELU)?"}
+    Q1 -->|"是"| CUBLAS["首选 cuBLAS / cuBLASLt (官方 Epilogue 融合)<br/>零开发成本直接吃满 95%+ 硬件峰值"]
+    Q1 -->|"否 (自定义量化 / 非标准累加 / 特殊 Attention)"| Q2{"是否属于 Memory-bound 逐元素/归约 或 中等复杂度自定义算子?"}
+    Q2 -->|"是"| TRITON["首选 OpenAI Triton<br/>Python 高效开发, 自动处理 Coalescing 与常规流水"]
+    Q2 -->|"否 (Compute-bound 压榨 Hopper/Blackwell 极限)"| Q3{"需要细粒度 Warp Specialization / TMA / FP8-FP4 非标缩放?"}
+    Q3 -->|"是 (快速研究/定制微内核)"| TKDG["选用 ThunderKittens (16x16 Tile C++) 或 DeepGEMM 轻量 JIT<br/>~100-300 行直驱 PTX WGMMA + TMA"]
+    Q3 -->|"是 (全架构企业级通用算子库)"| CUTLASS["选用 CUTLASS / CuTe 布局代数<br/>完整覆盖 SM80-SM100 与跨架构 Epilogue 模板"]
+```
+
+| 维度 | Raw CUDA C++ | OpenAI Triton | ThunderKittens / DeepGEMM | CUTLASS / CuTe |
+| :--- | :--- | :--- | :--- | :--- |
+| **代码量（高性能 GEMM）** | 250–600 行 | 60–100 行 | 100–300 行 | 800–3000 行模板 |
+| **编译速度** | 秒级 | 秒级（JIT） | 秒级（轻量 JIT） | 分钟级（模板实例化重） |
+| **Hopper TMA/WGMMA 掌控** | 需手写内联 PTX | 编译器黑盒生成 | **原生一等公民封装** | 完整支持（学习曲线陡） |
+| **最适合的工程定位** | 面试手撕、理解硬件微架构、定制归约 | 80% 业务自定义融合算子主力 | 前沿 FP8/FP4/Attention 极限突破 | 生产级通用 BLAS/引擎底座 |
+
+### 2.7 生产级排障实录（Production War Stories & Debugging Playbook）
+
+#### 事故一：手写 2D Register Tiled SGEMM 在 A100 上只跑出 PyTorch `A @ B` 的 16%，反复调参一周毫无起色
+- **现场症状**：工程师按 Simon Boehm 教程一步步写完 V6（`float4` + 2D Register Tiling + Padding），实测达到 `15.5 TFLOPS`；但拿 `torch.matmul(A, B)` 当基线一跑竟有 `98 TFLOPS`，以为自己写的 Kernel 存在重大 Bug 卡在 16%。
+- **排查根因**：A100 的纯 FP32 CUDA Core 理论峰值本来就只有 **`19.5 TFLOPS`**！他的 `15.5 TFLOPS` 实际上已经达到了惊人的 **79.5% 纯 FP32 硬件峰值**；而 PyTorch 的 `torch.matmul` 默认在 Ampere 上开启了 **TF32 Tensor Core**（峰值 `156 TFLOPS`），拿标量 FP32 去跟 Tensor Core 硬拼闹了大乌龙！
+- **根治方案**：建立严格基准纪律——比对纯 FP32 CUDA Core 必须显式设置 `torch.backends.cuda.matmul.allow_tf32 = False`；若要冲刺 100+ TFLOPS，则必须切换到 `wmma`/`mma.sync`/`wgmma` Tensor Core 路径。
+
+#### 事故二：Tiled GEMM 在 $K=512$ 单元测试全绿，放大到 $K=4096$ 线上训练偶发精度崩塌
+- **现场症状**：自定义 CUDA GEMM 跑 $512\times 512$ 与 cuBLAS 误差 `< 1e-4`；但接入真实模型跑到 $K=4096$ 时，每次运行结果都不确定，大约 15% 的元素误差飙到 `> 5.0`。
+- **排查根因**：典型的 **缺失第二个 `__syncthreads()` 造成 SMEM 读写数据竞争（WAR Hazard）**！内层 $K$-tile 计算完后，快的 Warp 还没等慢的 Warp 读完当前轮的 `As`/`Bs`，就冲进下一轮循环往 `As`/`Bs` 覆写了下一块数据。$K=512$ 时由于 Block 调度碰巧步调一致掩盖了竞争，放大 $K$ 后不同 Warp 遭遇不同内存延迟立刻暴露。
+- **根治方案**：① 在每个 $K$-tile 加载之后与计算之后**成对放置 `__syncthreads()`**（除非使用 Double Buffering 交替写 `buf[stage ^ 1]`）；② 上线前强制使用 `compute-sanitizer --tool racecheck ./test_gemm` 扫出全部 SMEM 竞争。
+
+#### 事故三：为了进一步减少 SMEM 访存，把微块从 $T_M=T_N=8$ 激进扩大到 $12\times 12$，TFLOPS 反跌 62%！
+- **现场症状**：按理论公式，$12\times 12$ 的 $\text{AI}_{\text{smem}}$ 比 $8\times 8$ 又高了 50%；结果编译完一跑，RTX 4090 上吞吐反而从 65 TFLOPS 断崖跌到 24 TFLOPS。
+- **排查根因**：`nvcc --ptxas-options=-v` 一行揭晓真相：`Used 255 registers, 192 bytes spill stores, 192 bytes spill loads`！累加器 `144` + 缓存与双缓冲临时寄存器直接击穿 255 单线程硬上限，导致内层循环每轮都在反复把累加器 **Spill 写回并读出慢速 Local Memory（HBM/L1）**。
+- **根治方案**：① 每次修改分块参数必看 `ptxas -v` 的 `spill stores/loads`（生产红线必须严格为 `0 bytes`）；② 使用 `__launch_bounds__(256, 2)` 引导编译器平衡寄存器与最小驻留 Block 数，将微块稳定锁定在 $T_M=T_N=8$ 或通过 Autotune 在无溢出合法空间内寻优。
+
+**CUDA 内核诊断 3 条黄金命令**：
+```bash
+# 1. 编译期立即检查每线程寄存器数、SMEM 用量与是否发生 Register Spilling
+nvcc -O3 -arch=sm_89 --ptxas-options=-v gemm.cu -o gemm
+# 2. 检测 Shared Memory 竞态与全局内存越界（消灭幽灵随机错）
+compute-sanitizer --tool racecheck ./gemm
+# 3. Nsight Compute 一键采集 Bank Conflict、合并访存率与 Stall 原因
+ncu --metrics l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum,smsp__sass_average_data_bytes_per_sector_mem_global_op_ld.pct,launch__registers_per_thread python sgemm_2d_tile_demo.py
+```
 
 ## 3. 工程实战与最小可运行代码
 
@@ -274,6 +353,28 @@ if __name__ == "__main__":
     print(f"2D Tiled SGEMM: {tc:.2f} TFLOPS | cuBLAS: {tb:.2f} TFLOPS ({100*tc/tb:.1f}% cuBLAS)")
 ```
 
+**预期定量输出对照表（RTX 4090 / 纯 FP32 关闭 TF32 / $M=N=K=4096$ & 归约 $N=2^{24}$）**：
+
+| 算子版本 | 核心指标 | 实测预期区间 (RTX 4090) | 硬件效率 / 占比 | 主导瓶颈诊断 |
+| :--- | :--- | :---: | :---: | :--- |
+| **Reduce V1** (交错寻址 SMEM) | Effective BW | $180\text{–}280\text{ GB/s}$ | 18%–28% HBM | Warp Divergence + 取模开销 |
+| **Reduce V3** (Grid-Stride + Warp Shuffle) | Effective BW | **$780\text{–}900\text{ GB/s}$** | **78%–90% HBM** | 逼近 GDDR6X 物理读带宽极限 |
+| **SGEMM V1** (Naive `row=tid.x`) | FP32 TFLOPS | $0.8\text{–}1.5\text{ TFLOPS}$ | ~1.5% cuBLAS | 32× 非合并 Global 事务雪崩 |
+| **SGEMM V2** (Coalesced `col=tid.x`) | FP32 TFLOPS | $5.5\text{–}8.5\text{ TFLOPS}$ | ~10% cuBLAS | HBM 带宽墙（$\text{AI}=0.25$） |
+| **SGEMM V3** ($32\times 32$ SMEM Tile) | FP32 TFLOPS | $12\text{–}17\text{ TFLOPS}$ | ~20% cuBLAS | SMEM `LDS` 读延迟与发射墙 |
+| **SGEMM V5** (本文 `BM=BN=64, TM=TN=4`) | FP32 TFLOPS | **$32\text{–}45\text{ TFLOPS}$** | **~50%–62% cuBLAS** | 标量 `LDG` 指令多、块尺寸较小 |
+| **SGEMM V6+** (`BM=BN=128, TM=TN=8, float4, DB`) | FP32 TFLOPS | **$60\text{–}70\text{ TFLOPS}$** | **~85%–93% cuBLAS** | 逼近 FP32 发射与 cuBLAS 上限 |
+
+**CUDA 算子研发上线前 8 项工程检查清单**：
+1. 性能计时严格使用 `torch.cuda.Event(enable_timing=True)` + Warmup + `torch.cuda.synchronize()`，杜绝测到异步 CPU Launch 虚高速度；
+2. 对比纯 FP32 CUDA 算子与 PyTorch 时务必显式设置 `allow_tf32 = False`；
+3. 检查每条全局内存读取与写回是否让 `threadIdx.x` 对应连续列维，确认 `ncu` 合并度接近 100%；
+4. 用 `ptxas -v` 验证 `spill stores = 0 bytes` 且 `spill loads = 0 bytes`，杜绝隐性 Register Spilling；
+5. 对非 2 次幂或任意边界尺寸（如 $M=1003, N=2049, K=517$）做边界越界单测，并跑 `compute-sanitizer --tool memcheck` 与 `racecheck`；
+6. 确认所有 `__syncthreads()` 均位于全 Block 一致可达的控制流外，绝不放在依赖 `threadIdx` 的早退分支中；
+7. 使用 `float4`（128-bit 向量化）前校验输入张量首地址与主步长（`K`, `N`）均满足 16 字节对齐，不满足时自动回退标量尾处理；
+8. 为 Hopper/Blackwell FP8 低精度矩阵乘配置两级 FP32 累加提升或块级缩放测试，核对大 $K$ 维（$K \ge 4096$）下与 FP64 真值的相对误差。
+
 ## 4. 融通精讲：开源书 × 公开课 × 标杆源码 × 论文合流
 
 ### 4.1 多源知识融通（统一视角与关键洞察）
@@ -380,16 +481,27 @@ if __name__ == "__main__":
 
 
 ## 5. 知识掌握清单
-- [ ] 能脱口而出 GPU 存储金字塔（Global / L2 / Shared / Register）的容量级差、带宽级差与延迟周期
-- [ ] 能从 128B Cache Line 事务角度量化分析合并访存（Coalescing）与跨步访问的性能雪崩
-- [ ] 能用 $\lfloor \text{addr}/4 \rfloor \bmod 32$ 推导 32-way Bank Conflict，并会用 Padding 与 XOR Swizzle 消除冲突
-- [ ] 掌握 Parallel Reduction 从交错寻址 → 顺序寻址 → Grid-Stride → `__shfl_down_sync` 的完整演进
-- [ ] 能用算术强度公式定量说明为何 SMEM Tiling 后仍需 2D Register Tiling 才能解放 FMA 算力
-- [ ] 理解 `float4`（128-bit 向量化访存）、Double Buffering 与 Register Spilling 对 Occupancy 的双重权衡
-- [ ] 熟练使用 `torch.utils.cpp_extension.load_inline` 将自定义 CUDA C++ Kernel 接入 PyTorch 并做严谨计时
+- [ ] `[L1]` 能脱口而出 GPU 存储金字塔（Global / L2 / Shared / Register）的容量级差、带宽级差与延迟周期
+- [ ] `[L1]` 能从 128B Cache Line 事务角度量化分析合并访存（Coalescing）与跨步访问的性能雪崩
+- [ ] `[L1]` 能用 $\lfloor \text{addr}/4 \rfloor \bmod 32$ 推导 32-way Bank Conflict，并会用 Padding 与 XOR Swizzle 消除冲突
+- [ ] `[L2]` 掌握 Parallel Reduction 从交错寻址 → 顺序寻址 → Grid-Stride → `__shfl_down_sync` 的完整演进
+- [ ] `[L2]` 能用算术强度公式定量说明为何 SMEM Tiling 后仍需 2D Register Tiling 才能解放 FMA 算力
+- [ ] `[L2]` 理解 `float4`（128-bit 向量化访存）、转置写入 `As`、Double Buffering 与 Register Spilling 对 Occupancy 的权衡
+- [ ] `[L2]` 熟练使用 `torch.utils.cpp_extension.load_inline`、`nvcc --ptxas-options=-v` 与 `compute-sanitizer` 调试 CUDA C++ Kernel
+- [ ] `[L3]` 能完整复述 Simon Boehm 10 步 SGEMM 阶梯每一步拆除的旧瓶颈与暴露的新瓶颈，以及 Warp Tiling 的硬件动机
+- [ ] `[L3]` 能解释 Hopper FP8 `WGMMA` 14-bit（FP22）硬件累加截断根因，以及 `DeepGEMM` 两级 FP32 累加提升的工程解
+- [ ] `[L3]` 能区分 Raw CUDA、Triton、ThunderKittens/DeepGEMM 与 CUTLASS/CuTe 的适用边界，并用 `ncu` 计数器定位慢算子瓶颈
 
 ## 6. 单卡适配动手 Lab
 > **TDD Kata 快速入口**：先在 `./labs/exercise.py` 实现分块 Tiled GEMM、32-Bank 冲突检测器与并行树形归约，再运行 `python scripts/run-labs.py --node cuda-gemm-opt`（`--mode bugs` 复现 32-way Bank Conflict 与分块越界脏值）。
+
+### Kata 输入/输出验证契约
+
+| 核心验收能力 | 输入契约 | 必须满足的关键不变量 |
+| :--- | :--- | :--- |
+| **32-Bank 冲突检测器** | 线程地址偏移数组 / 二维 Tile 步长 | 准确按 $\lfloor \text{byte\_addr}/4 \rfloor \bmod 32$ 计算最大同 Bank 不同地址路数（`tile[32][32]` 按列读报 `32-way`，`tile[32][33]` 报 `1-way` 零冲突） |
+| **分块 Tiled GEMM 模拟器** | 任意尺寸（含非整除边界）矩阵 $A, B$ 与分块 `(BM, BN, BK)` | 正确处理越界补零，输出与 `A @ B` 精度对齐 `< 1e-5` 且正确统计 Global 访存缩减倍数 |
+| **并行树形归约器** | 任意长度浮点数组 | 精确执行 $\lceil \log_2 N \rceil$ 轮折半合并，消除交错分支发散与越界脏值 |
 
 ### Lab 1：Warp Shuffle 并行归约带宽极限挑战（`./labs/lab1_warp_reduction.py`）
 1. **实验步骤**：基于 `load_inline` 在单卡上实现 3 个版本的 Sum Reduction：① 朴素交错寻址 SMEM 归约；② 顺序寻址 SMEM 归约；③ Grid-Stride + `__shfl_down_sync` 归约。在 $N = 2^{24}, 2^{26}$ 两个尺寸上对比有效带宽（GB/s）并与 `torch.sum` 对照。
@@ -401,9 +513,15 @@ if __name__ == "__main__":
 2. **预期量化验证**：你应观察到清晰的性能阶梯跃升：V1 (< 3% cuBLAS) → V2 (~10%) → V3 (~18–25%) → V4（**50%–75% cuBLAS**）；且 `torch.backends.cuda.matmul.allow_tf32 = False` 关闭 TF32 后对比才公平（否则 cuBLAS 默认走 TF32 Tensor Core，峰值远超纯 FP32 CUDA Core！）。
 3. **常见踩坑点**：① **忘记关闭 TF32**（Ampere 及以后显卡 PyTorch 可能走 TF32，对比纯 FP32 算子时务必先设 `torch.backends.cuda.matmul.allow_tf32 = False`）；② 循环内漏写第二个 `__syncthreads()`，导致快 Warp 提前覆写下一轮 `As/Bs` 引发随机精度炸裂。
 
+### 进阶挑战（Stretch Challenges）
+
+- **`[S1]` `float4` 向量化 + 转置 SMEM 冲刺 80%+ cuBLAS**：改造第 3 节代码二，将 `BM=BN=128, BK=8, TM=TN=8`，使用 `reinterpret_cast<const float4*>` 做 128-bit 合并加载并在写入 `As` 时顺手转置，结合 `LDS.128` 实测单卡 TFLOPS 逼近 cuBLAS FP32 的 80%–90%。
+- **`[S2]` Double Buffering 软件流水重叠**：分配 `As[2][BK][BM+4]` 与 `Bs[2][BK][BN+4]`，在计算第 `k` 轮外积的同时把第 `k+1` 轮数据异步/预取进另一半缓冲（Ampere+ 可进一步尝试 `cp.async.ca.shared.global`），用 `ncu` 验证 `Stall Long Scoreboard` 占比显著下降。
+- **`[S3]` 复现 Hopper FP22 WGMMA 精度漂移与 DeepGEMM 两级 FP32 提升**：在纯 PyTorch 中写一个 20 行位掩码函数（将 FP32 尾数截断低 10 位模拟 14-bit 累加），在 $K=8192$ 上对比“全程低精度累加”与“每 `BLOCK_K=128` 提升至真 FP32 累加”相对 FP64 真值的相对 L2 误差，亲眼见证误差暴降超过 1 个数量级。
+
 ## 7. 过关自检题（含折叠参考要点）
 
-1. **为什么在 Naive CUDA GEMM 中，仅仅把 `threadIdx.x` 从映射矩阵行 `row` 改为映射列 `col`，性能就能暴涨 5~10 倍？**
+1. **`[L1]` 为什么在 Naive CUDA GEMM 中，仅仅把 `threadIdx.x` 从映射矩阵行 `row` 改为映射列 `col`，性能就能暴涨 5~10 倍？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -413,7 +531,7 @@ if __name__ == "__main__":
 
 </details>
 
-2. **Shared Memory 的 32 个 Bank 如何映射地址？为什么按列读 `__shared__ float tile[32][32]` 会触发 32-way Bank Conflict，加 1 列变成 `[32][33]` 就能彻底解决？**
+2. **`[L1]` Shared Memory 的 32 个 Bank 如何映射地址？为什么按列读 `__shared__ float tile[32][32]` 会触发 32-way Bank Conflict，加 1 列变成 `[32][33]` 就能彻底解决？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -423,7 +541,7 @@ if __name__ == "__main__":
 
 </details>
 
-3. **既然 Shared Memory Tiling（$32\times 32$）已经把 Global Memory 流量砍掉了 32 倍，为什么实测性能仍不到 cuBLAS 的 25%，必须再做 2D Register Tiling？**
+3. **`[L2]` 既然 Shared Memory Tiling（$32\times 32$）已经把 Global Memory 流量砍掉了 32 倍，为什么实测性能仍不到 cuBLAS 的 25%，必须再做 2D Register Tiling？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -433,12 +551,51 @@ if __name__ == "__main__":
 
 </details>
 
-4. **为什么 2D Register Tiling 的微块尺寸 $T_M \times T_N$ 不能无限放大（例如设为 $16 \times 16$）？会出现什么微架构副作用？**
+4. **`[L2]` 为什么 2D Register Tiling 的微块尺寸 $T_M \times T_N$ 不能无限放大（例如设为 $16 \times 16$）？会出现什么微架构副作用？**
 
 <details><summary>参考思路与定量要点</summary>
 
 - 每个 CUDA 线程的硬件寄存器硬上限为 **255 个 32-bit 寄存器**，且每个 SM 总寄存器池固定（通常 65,536 个 32-bit 寄存器）。
 - 若设 $T_M = T_N = 16$，仅累加器 `acc[16][16]` 就需 **256 个寄存器**，直接突破单线程 255 上限，编译器被迫触发 **Register Spilling（寄存器溢出）**，将多余变量逐出到位于 Global Memory（经 L1/L2 缓存）的 Local Memory，延迟从 1 cycle 恶化到数百 cycles。
 - 即使未溢出，单线程占用过多寄存器也会急剧压低 SM **Occupancy**（常驻活跃 Warp 数减少），导致无法通过 Warp 切换隐藏全局访存延迟。工业界 SGEMM 常取 $T_M=T_N=8$（约 64 累加器 + 16 缓存 + 辅助寄存器 $\approx 100 \sim 128$ 个/线程）。
+
+</details>
+
+5. **`[L2]` 既然 `+1` Padding 就能消除 Bank Conflict，为什么 CUTLASS、FlashAttention 等现代生产级 Tensor Core 内核几乎全面改用 XOR Swizzle 而不再用 `+1` Padding？**
+
+<details><summary>参考思路与定量要点</summary>
+
+- **破坏 16B 对齐导致向量化指令失效**：`float4`（128-bit `LDG.128`/`STS.128`）与 Tensor Core 专用的 `ldmatrix` / Hopper TMA 硬件描述符都强要求每行地址按 **16 Bytes（或 128 Bytes）对齐**；加 1 个 `float`（4 B）或 1 个 `half`（2 B）会彻底破坏对齐，若改成加 4 个 `float`（16 B）或 8 个 `half` 又会浪费宝贵的片上 SMEM 容量（直接砍掉流水级数 `num_stages` 或 Occupancy）；
+- **XOR Swizzle 两全其美**：通过把列块索引与行索引做按位异或（如 `col' = col ^ row`），因为异或是集合上的双射，**零额外字节开销、严格保持 16B/128B 向量对齐**，且无论按行写还是转置按列读都严格落入互异的 Bank，实现零冲突与零空间浪费。
+
+</details>
+
+6. **`[L3]` `deepseek-ai/DeepGEMM` 为什么只用 ~300 行代码就能在 Hopper FP8 GEMM 上追平甚至超越重型 CUTLASS 模板？它是如何解决 Hopper Tensor Core 神秘的 “FP22 精度漂移” 问题的？**
+
+<details><summary>参考思路与定量要点</summary>
+
+- **轻量 JIT 取代 C++ 模板爆炸**：CUTLASS 为覆盖所有通用形状与数据类型需离线展开数百层模板，编译极慢；DeepGEMM 直接在运行期按实际矩阵 `(N, K, BLOCK_M, BLOCK_N)` 注入 `constexpr` 做轻量 `nvcc` JIT，只针对 Hopper SM90 原生封装 `TMA + WGMMA`，代码简洁到 300 行且编译器可做彻底循环展开与死代码消除；
+- **破解 Hopper FP8 WGMMA 的 14-bit（FP22）累加截断**：Hopper FP8 `WGMMA` 虽然对外宣称累加到 FP32 寄存器，但硬件乘加树内部为省芯片面积实际把中间尾数截断到了仅 **~13–14 bit**；当 $K=7168$ 时连续累加会导致明显数值漂移甚至训练发散。DeepGEMM 采用 **两级 FP32 累加**：每个 `BLOCK_K=128` 块内由 WGMMA 极速跑完 4 条 `m64nNk32`，随即在 **CUDA Core 上用完整 23-bit 尾数 FP32 `FFMA`** 乘以本块缩放因子 $s_A \cdot s_B$ 归并到外层 `final_accum` 寄存器——既 100% 消除精度漂移，又借异步 WarpGroup 流水把 CUDA Core 提升耗时几乎完全掩盖！
+
+</details>
+
+7. **`[Staff]` 性能排障三连追问：团队为 H100 推理引擎手写了一个融合算子 `Fused_FP8_GEMM_SiLU`（尺寸 $M=256, N=4096, K=4096$），单元测试精度完全对齐，但压测吞吐只有 cuBLASLt FP8 的 31%。你只有 15 分钟用 `ncu` 定位并给出改造方案，请回答三连追问：**
+   - **追问 A（`ncu` 第一眼看哪 4 个指标？）**：如何用 Roofline、`Warp Stall`、`Bank Conflicts` 与 `Wave Quantization` 四大指标快速把问题锁定到精确微架构层级？
+   - **追问 B（Wave Quantization 陷阱）**：当 $M=256, N=4096$、Kernel 分块设为 `BM=128, BN=128` 时，全网格只有多少个 Thread Block？在拥有 132 个 SM 的 H100 上，单靠改哪一个分块维度就能瞬间把吞吐拉升 1.6× 以上？
+   - **追问 C（小 $M$ 维度的 Split-K / Persistent Kernel 改造）**：如果线上 Decode 阶段 $M$ 进一步降到 `M=32`，无论怎么切 `BM, BN` 全网格都填不满 132 个 SM，你会用哪两种高阶技巧救活 SM 利用率并控制原子归约代价？
+
+<details><summary>Staff 级三连参考排障要点</summary>
+
+- **追问 A（`ncu` 4 指标分诊）**：
+  1. `SOL (Speed of Light) Compute vs Memory %`：确认两者是否都低（若均 < 40%，不是带宽墙也不是算力墙，而是**网格太小 SM 饿死 / Latency-bound / 同步阻塞**）；
+  2. `Warp State Statistics`：`Stall Long Scoreboard` 高说明缺乏异步双缓冲/TMA 流水隐藏 HBM 延迟；`Stall Short Scoreboard` / `MIO Throttle` 高说明存在 SMEM Bank Conflict 或 `LDS` 过载；`Stall Barrier` 高说明块内负载不均或多余 `__syncthreads()`；
+  3. `Memory Workload Analysis`：核查 Global 合并度（Bytes/Sector）、SMEM Bank Conflicts 次数以及 `Local Memory Spill Bytes`（必须为 0）；
+  4. `Launch Statistics`：看总 Grid Blocks 数量与 132 SM 的整除余数（Wave Quantization 尾波浪费）。
+- **追问 B（Wave Quantization 精确算账）**：
+  - `M=256, N=4096` 配 `BM=128, BN=128` 时，Grid 总 Block 数仅为 $(256/128) \times (4096/128) = 2 \times 32 = \mathbf{64\text{ Blocks}}$！在 **132 SM 的 H100 上，足足 68 个 SM（超过一半算力！）全程处于彻底闲置状态**，理论利用率天花板直接被砍半！
+  - 仅需将分块改为 `BM=64, BN=128`（Grid = $4 \times 32 = \mathbf{128\text{ Blocks}}$，命中 97% 的 132 SM，几乎完美单波满载）或 `BM=64, BN=64`（256 Blocks，约 2 Waves），即可在零算法改动下瞬间把吞吐拉升 **1.6×–1.9×**！
+- **追问 C（小 $M=32$ 的 Split-K 与 Stream-K 救场）**：
+  1. **Split-K 并行**：当 $M=32, N=4096$ 时，沿 $K=4096$ 切分为 $S_k = 4\text{ 或 }8$ 份让更多 Block 并行吃满 132 个 SM；为避免高并发 `atomicAdd` 锁竞争与非确定性误差，采用 **两阶段归约（Workspace Buffer + 轻量 Epilogue Reduction Kernel）** 或在每个 Split-K 完成时用轻量级 Semaphore 顺序合并，再融合执行 `SiLU`；
+  2. **Stream-K + Persistent Kernel**：按全卡 132 个 SM 发射恰好 132 个常驻持久 Block，把所有输出 Tile 的所有 $K$-step 均匀划给 132 个 SM 严格零尾波切分（彻底根除任意小 $M$ 下的 Wave Quantization），并结合 TMA 异步多播减少小 $M$ 读大权重矩阵 $B$ 的 L2/HBM 冗余流量。
 
 </details>

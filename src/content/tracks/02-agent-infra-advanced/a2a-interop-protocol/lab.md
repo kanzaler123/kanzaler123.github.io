@@ -207,8 +207,8 @@ class A2AJsonRpcServer:
                 `{"state": str, "status_message": str | None, "artifacts": list[dict] (optional)}`
                 Attach any returned artifacts (`artifactId`, `parts`, optional `append`),
                 then transition task to `result["state"]` and return updated task.
-          - `tasks/get` -> params `{taskId}` -> returns task
-          - `tasks/cancel` -> params `{taskId}` -> transitions task to `canceled` and returns task
+          - `tasks/get` -> params `{id}` (legacy alias: taskId) -> returns task
+          - `tasks/cancel` -> params `{id}` (legacy alias: taskId) -> transitions task to `canceled` and returns task
         """
         # TODO(Kata): Implement A2A JSON-RPC 2.0 routing, multi-turn resume, and error mapping.
         raise NotImplementedError("TODO(Kata): implement A2AJsonRpcServer.handle_request")
@@ -383,7 +383,7 @@ class TestA2AInteropProtocol(unittest.TestCase):
 
         # Turn 3: late retry or cancel against completed task -> JSON-RPC -32002 error
         r_late = srv.handle_request(
-            {"jsonrpc": "2.0", "id": 3, "method": "tasks/cancel", "params": {"taskId": "job-100"}}
+            {"jsonrpc": "2.0", "id": 3, "method": "tasks/cancel", "params": {"id": "job-100"}}
         )
         self.assertEqual(r_late["error"]["code"], -32002)
 
@@ -392,7 +392,7 @@ class TestA2AInteropProtocol(unittest.TestCase):
         self.assertEqual(srv.handle_request({"jsonrpc": "1.0", "id": 1, "method": "tasks/get"})["error"]["code"], -32600)
         self.assertEqual(srv.handle_request({"jsonrpc": "2.0", "id": 2, "method": "unknown/op"})["error"]["code"], -32601)
         self.assertEqual(
-            srv.handle_request({"jsonrpc": "2.0", "id": 3, "method": "tasks/get", "params": {"taskId": "missing"}})[
+            srv.handle_request({"jsonrpc": "2.0", "id": 3, "method": "tasks/get", "params": {"id": "missing"}})[
                 "error"
             ]["code"],
             -32001,
@@ -407,7 +407,7 @@ class TestA2AInteropProtocol(unittest.TestCase):
                 "params": {"taskId": "job-c", "contextId": "c", "message": {"role": "user", "parts": []}},
             }
         )
-        rc = srv.handle_request({"jsonrpc": "2.0", "id": 5, "method": "tasks/cancel", "params": {"taskId": "job-c"}})
+        rc = srv.handle_request({"jsonrpc": "2.0", "id": 5, "method": "tasks/cancel", "params": {"id": "job-c"}})
         self.assertEqual(rc["result"]["status"]["state"], "canceled")
         ext = srv.handle_request({"jsonrpc": "2.0", "id": 6, "method": "agent/authenticatedExtendedCard"})
         self.assertEqual(ext["result"]["name"], "ZetaInvoiceAgent")
@@ -473,7 +473,7 @@ def drill_terminal_state_zombie_resurrection() -> None:
         }
     )
     late_cancel = srv.handle_request(
-        {"jsonrpc": "2.0", "id": 2, "method": "tasks/cancel", "params": {"taskId": "pay-77"}}
+        {"jsonrpc": "2.0", "id": 2, "method": "tasks/cancel", "params": {"id": "pay-77"}}
     )
     final_state = srv.store.get_task("pay-77")["status"]["state"]
     print(
@@ -758,18 +758,18 @@ class A2AJsonRpcServer:
             return self._ok(req_id, self.agent_card)
 
         if method == "tasks/get":
-            tid = params.get("taskId")
+            tid = params.get("id", params.get("taskId"))
             if not isinstance(tid, str) or not tid:
-                return self._err(req_id, -32602, "Missing taskId")
+                return self._err(req_id, -32602, "Missing id")
             try:
                 return self._ok(req_id, self.store.get_task(tid))
             except KeyError as exc:
                 return self._err(req_id, -32001, str(exc))
 
         if method == "tasks/cancel":
-            tid = params.get("taskId")
+            tid = params.get("id", params.get("taskId"))
             if not isinstance(tid, str) or not tid:
-                return self._err(req_id, -32602, "Missing taskId")
+                return self._err(req_id, -32602, "Missing id")
             try:
                 task = self.store.transition(tid, "canceled", "canceled by client")
                 return self._ok(req_id, task)

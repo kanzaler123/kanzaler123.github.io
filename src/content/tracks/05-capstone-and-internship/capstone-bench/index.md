@@ -38,6 +38,15 @@ print(f"均值={mean_ms:.1f}ms (看起来还行?) | P50={p50_ms:.1f}ms | P95={p9
 
 > 接下来进入 `§1` 与 `§2`，你将掌握可信压测报告四要素、三层 Bottleneck Trace 证据链与向 `kanzaler123.github.io` 单向蒸馏的完整工程契约。
 
+### 0.4 初学者高频误区 vs 真实系统（Myth vs Reality）
+
+| 常见直觉误区（Myth） | 真实生产系统物理现实（Reality） | 工程后果与反制铁律 |
+| :--- | :--- | :--- |
+| **误区 1**：“测 CUDA 算子或推理延迟，直接用 `t0 = time.time(); y = model(x); dt = time.time() - t0` 就很准。” | PyTorch GPU 算子是**异步发射**的！`time.time()` 测出来的只是 CPU 把指令塞进 CUDA Stream 队列的耗时（几百微秒），GPU 可能还在慢慢算；甚至未剔除前 10% Warmup 会混入 CUDA Graph 首次编译的秒级尖刺。 | GPU 微基准必须用 `torch.cuda.synchronize()` 或 CUDA Events 计时、显式区分 L2 冷热，并统一丢弃前 **10% Warmup** 样本。 |
+| **误区 2**：“我用 16 并发固定线程循环压测（Closed-Loop）测出 P99 才 400 ms，说明线上扛得住高流量！” | 这犯了系统压测头号大忌——**协调遗漏（Coordinated Omission）**：固定并发下，后端一旦变慢客户端自动跟着变慢发压，完全不会产生真实线上泊松到达时的队列雪崩！ | 摸最大饱和吞吐用 Closed-Loop，**验尾延迟 SLA 与过载拐点必须用 Open-Loop 泊松发压器**（如 `vllm/benchmarks/benchmark_serving.py`）。 |
+| **误区 3**：“流式输出只要报 TPOT（单 Token 平均生成时间）就够了，没必要额外记录 ITL。” | TPOT 是把整条 200-token 生成总时间除以 199 算出来的**均值**！哪怕中途被一条 8K 长 Prompt 抢占冻住 800 ms，摊平到 200 个词上 TPOT 只涨 4 ms，但前端用户已经明显感受到卡顿。 | 流式压测必须同时输出 **TPOT 与逐 Token 的 ITL P95/P99**，精准抓出 Chunked Prefill 抢占或 GC 停顿毛刺。 |
+| **误区 4**：“把本地学习仓库里的整个目录直接 `cp -r` 到 `kanzaler123.github.io` 就能当作品集，省事又全面。” | 面试官最多只给你 3 分钟扫一眼展示站；夹杂本地踩坑草稿、未勾选 TODO、超长单页和数百 MB `.nsys-rep` 的仓库不仅会把 CI 拖崩，更会直接掩埋你最硬核的消融数据。 | 严格执行**单向精选蒸馏 + 多 Tab 分层**（`index.md` / `math-*.md` / `arch-*.md` / `lab-*.md`），每次发布前跑通 `build:dag`、`check`、`build` 三连 CI 门禁。 |
+
 ## 1. 为什么必须解决它？（第一性原理与真实痛点）
 
 无数同学在简历上写“端到端延迟降低 65%，吞吐提升 3×”，但面试官只追问三句就会露馅：
@@ -109,6 +118,78 @@ flowchart LR
    npm run build       # 生产构建零报错验证
    npm run dev         # 浏览器目视验收 DAG 走线与单栏排版无截断
    ```
+
+### 2.4 手算演练（Worked Numerical Walkthrough）：从原始样本到可信 P99、Bootstrap 95% CI 与质量门禁判定
+
+用一组具体的 50 条压测原始样本，一步步手算清“为什么统计学纪律能拦住 90% 的虚假优化结论”：
+
+1. **Step 1 · 10% Warmup 剔除对 P99 的决定性修正**：
+   - 假设 `O1` 共发 50 条请求，前 5 条因首次 CUDA Graph 捕获 + 权重冷页缺页耗时 `[4200, 3100, 1800, 1100, 950] ms`，后 45 条稳态分布在 `180–260 ms`（仅 1 条长尾 340 ms）。
+   - 若**不剔除 Warmup**：P95 落到第 48 名（`1,800 ms`）、P99 落到第 50 名（`4,200 ms`）——稳态系统被错判成尾延迟崩溃！
+   - 按规范丢弃前 `int(50 * 0.10) = 5` 条后，有效样本 $n = 45$：稳态 P50 = `212 ms`、P95 = `254 ms`、P99 = `340 ms`，真实复现稳态服务水平。
+
+2. **Step 2 · 均值掩盖长尾的定量差距**：
+   - 取 0 节玩具分布（98 条 `20 ms` + 2 条长尾 `1800 ms`、`2200 ms`）：
+
+     $$
+     \text{Mean} = \frac{98 \times 20 + 1800 + 2200}{100} = \mathbf{59.6\text{ ms}}, \qquad \text{P50} = \mathbf{20.0\text{ ms}}, \qquad \text{P99} = \mathbf{2{,}200.0\text{ ms}}
+     $$
+
+   - **P99 是 Mean 的 $36.9\times$、P50 的 $110\times$**！如果 SLO 规定 `TTFT < 200 ms`，只看 Mean（59.6 ms）会以为大获全胜，而对 10 轮串联的 Agent 来说，每轮 2% 撞上长尾意味着整条任务撞上至少 1 次卡顿的概率高达 $1 - 0.98^{10} = \mathbf{18.3\%}$！
+
+3. **Step 3 · Bootstrap 95% CI 判别“真提速 vs 随机噪声”**：
+   - 假设 `O1` 的 P50 耗时为 `2,010 ms`（Bootstrap 500 次重采样得到 95% CI `[1,950, 2,075] ms`），微调参数得到候选版本 `O1b` P50 为 `1,975 ms`（95% CI `[1,910, 2,045] ms`）。
+   - 两段置信区间 `[1950, 2075]` 与 `[1910, 2045]` 存在**大面积重叠**——说明所谓“快了 1.7%”在统计学上极可能只是随机波动，严禁写进简历吹嘘！而 `O2` 的 95% CI 为 `[1,520, 1,630] ms`，与 `O1` 完全零重叠，才构成确凿可信的显著收益。
+
+4. **Step 4 · 质量护栏一票否决算账（`pass^k` 放大效应）**：
+   - 若 `B0` 在 30 题确定性 Eval 上单次成功率 $p = 0.85$，则连续 3 次全部通过率 $\text{pass}^3 = 0.85^3 = \mathbf{61.4\%}$；
+   - 若某激进优化 `O_bad` 把延迟砍半但把单次成功率拉低到 $p = 0.75$（看似仅掉 10%），实际 $\text{pass}^3 = 0.75^3 = \mathbf{42.2\%}$（**可靠性暴跌 19.2 个百分点！**），自动化门禁立即输出 `BLOCK_QUALITY_REGRESSION` 阻断发布。
+
+### 2.5 选型决策树与临界拐点矩阵（Decision Tree & Scaling Thresholds）
+
+```mermaid
+flowchart TD
+    S0["需要为融合项目产出硬核压测与展示站作品集"] --> Q1{"当前验证目标是哪一层?"}
+    Q1 -->|"L1 算子 / 采样掩码微基准"| MICRO["CUDA Events + L2 冷热控制 + nsys 时间线"]
+    Q1 -->|"L2 推理引擎饱和吞吐极限"| CLOSED["Closed-Loop 固定并发扫曲线 (B=1..64) + /metrics"]
+    Q1 -->|"L2/L3 线上 SLA 尾延迟与过载拐点"| OPEN["Open-Loop 泊松发压 (固定 QPS) + ITL/TTFT P99 + Goodput"]
+    MICRO --> AGG["统一聚合: 去 10% Warmup + P50/P95/P99 + 95% CI + Eval pass^3"]
+    CLOSED --> AGG
+    OPEN --> AGG
+    AGG --> Q2{"所有 deliverable 达标且质量门禁通过?"}
+    Q2 -->|"否"| FIX["回溯 Trace 瀑布定位退化并修复"]
+    Q2 -->|"是"| DISTILL["单向蒸馏多 Tab 至 kanzaler123.github.io 并跑通 3 连 CI 门禁"]
+```
+
+| 评测范式 | 适用问题 | 必须同时采集指标 | 典型误用风险 |
+| :--- | :--- | :--- | :--- |
+| **L1 CUDA Microbench** | Triton 算子、Bitmask Kernel、量化核 | CUDA Event 中位数、有效带宽 `TB/s`、MBU/MFU、`nsys` Launch Gap | 用 `time.time()` 测异步发射或未清空 L2 Cache |
+| **L2 Closed-Loop 压测** | 单卡最大并发、显存水位、饱和吞吐 | Output `tok/s`、`gpu_cache_usage`、`num_preemptions_total` | 误拿 Closed-Loop 延迟当线上真实排队 SLA |
+| **L2 Open-Loop 泊松压测** | 生产尾延迟、洪峰拐点、Early Rejection | TTFT/ITL/TPOT P50/P95/P99、Goodput QPS、429 拒绝率 | 发压端单线程瓶颈导致发压速率不达标 |
+| **L3 Agent E2E + 蒸馏** | 作品集展示、简历量化、面试 5 层深挖 | 5 桶瀑布、B0→O3 消融代价列、`pass@1` & `pass^3`、CI 零报错 | 搬运未蒸馏草稿或提交大体积 `.nsys-rep` 撑爆 Git |
+
+### 2.6 生产事故与排障手册（Production War Stories & Debugging Playbook）
+
+#### 事故 1：Closed-Loop“协调遗漏”造出虚假完美 P99，上线第一天即遭洪峰打穿
+- **故障现象**：团队用 16 线程死循环压测脚本（Closed-Loop）测出“服务可扛 16 并发且 P99 TTFT 仅 380 ms”，自信按 20 QPS 切入线上真实流量，结果上线 3 分钟队列积压 400 条，P99 TTFT 飙升至 14 秒、上游大面积超时重试。
+- **第一性原理根因**：典型的 **Coordinated Omission（协调遗漏）**！在 Closed-Loop 中，一旦某条长请求拖慢引擎 2 秒，对应发压线程会乖乖等这 2 秒才发下一条，自动“体贴地降速配合后端”；而线上真实用户的请求服从独立泊松过程，绝不会因为你慢了就暂停发请求，排队长度瞬间按 $M/M/1$ 在 $\rho \to 1$ 处发散！
+- **排障定位与永久修复**：
+  1. 改用 `vllm/benchmarks/benchmark_serving.py --request-rate <QPS>` 跑 Open-Loop 扫频曲线（如 4 / 8 / 12 / 16 / 20 QPS），清晰画出典型的“曲棍球棒（Hockey Stick）”拐点图——发现真实 SLO 拐点在 **11 QPS** 而非拍脑袋换算的 20 QPS；
+  2. 所有对外报告的容量上限均以 **Open-Loop 下同时满足 TTFT & TPOT SLO 的最大 Goodput QPS 的 80%** 作为生产安全水位。
+
+#### 事故 2：只盯平均 TPOT 错失 800 ms 流式冻屏卡顿
+- **故障现象**：线上用户持续投诉“AI 打字经常突然卡住 1 秒再一口气蹦出来”，但监控大盘上的 `TPOT P95 = 24 ms` 一片绿灯（远优于 35 ms SLO），研发一度怀疑是前端浏览器渲染 Bug。
+- **第一性原理根因**：每条回复平均 250 tokens，中途每次新到达一条 12K 长 Prompt 未开启合适粒度的 Chunked Prefill，直接霸占 GPU 800 ms；把这 800 ms 均摊进 250 tokens 的 TPOT 计算后，平均每词只增加 `800 / 249 = 3.2 ms`（从 21 ms 涨到 24.2 ms），完美躲过了 TPOT 告警！
+- **排障定位与永久修复**：
+  1. 在流式客户端压测器与线上网关同时埋点 **逐 Chunk 间隔 ITL（Inter-Token Latency）P95/P99**，立刻抓到 `ITL P99 = 815 ms` 与新进长请求时间戳 100% 重合；
+  2. 开启并调优 `--enable-chunked-prefill --max-num-batched-tokens 2048`（或切换 PD 分离），将 `ITL P99` 从 `815 ms` 压回 **`< 45 ms`**，前端打字丝滑度彻底恢复。
+
+#### 事故 3：蒸馏同步 `kanzaler123.github.io` 违背 DAG 契约触发 CI 集体红灯
+- **故障现象**：辛辛苦苦写完融合项目复盘并同步到展示站目录后，执行 `npm run build:dag` 与 `npm run check` 连环报错退出，部署流水线阻断。
+- **第一性原理根因**：高频三大踩坑点——① 顺手把某些未开始节点的 frontmatter 写成了 `status: locked`（展示站规范严禁手写 `locked`，必须由 `build:dag` 从 `todo` 自动拓扑推导）；② 为了把所有实验塞进同一层，在 `stageOrder: 2` 下放了 5 个节点（超出每行 ≤ 4 卡的网格上限）；③ 把 `180 MB` 的 `.nsys-rep` 原始文件直接提交进了 `public/` 目录触发 GitHub 100 MB 单文件硬拒。
+- **排障定位与永久修复**：
+  1. 严格对照 `templates/publish-to-site.md` 修正 `status` 仅用 `todo | learning | mastered`，精简并拆分超载行保证每行 `<= 4` 卡、标题不截断；
+  2. 将 `.nsys-rep` 转为轻量 PNG 关键帧 + JSON 摘要统计表入库，本地依次跑通 `npm run build:dag`、`npm run check`、`npm run build` 全部零报错后再提交推送。
 
 ## 3. 工程实战与最小可运行模板
 
@@ -229,6 +310,26 @@ if __name__ == "__main__":
     demo_generate()
 ```
 
+### 本节实验预期定量输出对照表
+
+| 运行脚本 / 实验环节 | 关键观察指标 | 健康参考值 | 异常信号与排查指向 |
+| :--- | :--- | :--- | :--- |
+| `0` 节均值 vs 分位玩具 | 100 条右偏样本的 Mean / P50 / P95 / P99 | `Mean=59.6ms`, `P50=20.0ms`, `P99=2200.0ms`（尾差 37×） | 任何只报 Mean 不报 P95/P99 的报告一律判定不可信 |
+| `demo_generate()`（本节代码） | `B0 -> O3` 剔除 10% 预热后的 P50/P95、95% CI、五桶拆解 | `n=45`（50 条去 5 条预热）；`B0 -> O3` 提速约 **2.6×–2.9×**；95% CI 零重叠且通过率从 `~84%` 升至 `~95%` | 若 `O2` 与 `O1` 置信区间重叠严重，说明样本量不足或噪声过大 |
+| Tier 0 Kata (`capstone-bench`) | P50/P95/P99、Bootstrap 95% CI、质量回归门禁与报告渲染 | 红转绿全过；`--mode bugs` 复现未去 Warmup 污染与静默放行掉点 | 检查分位数索引边界与 `BLOCK_QUALITY_REGRESSION` 阈值 |
+| `kanzaler123.github.io` 蒸馏 CI | `build:dag` + `check` + `build` 三连命令 | 0 error / 0 warning、无环、无悬空依赖、单行 ≤ 4 卡、零大文件 | 常见违约：手写 `status: locked` 或引用跨 Track 拼错的 `id` |
+
+### 压测复盘与发布 8 项上线前核对清单（Checklist）
+
+1. **环境版本完全锁定**：报告顶部完整记录 GPU/CPU/RAM、Driver、CUDA、PyTorch、vLLM/SGLang 精确版本与模型量化位数；
+2. **双范式压测覆盖**：饱和吞吐走 Closed-Loop，尾延迟与过载拐点走 Open-Loop 泊松发压，杜绝协调遗漏；
+3. **Warmup 与分位纪律**：显式剔除前 10% Warmup，同时披露 **TTFT + ITL + TPOT 的 P50 / P95 / P99** 与 **95% Bootstrap CI**；
+4. **单变量消融带代价列**：`B0 -> O1 -> O2 -> O3` 每次只动一个开关，每行必须诚实列出资源代价与 Eval `pass@1 / pass^3`；
+5. **三层证据链互证**：同时具备 L1 `nsys`/`torch.profiler`、L2 推理 `/metrics` 与 L3 OTel 五桶瀑布图，且含 ≥ 1 个反直觉瓶颈故事；
+6. **单向精选与多 Tab 拆分**：对外站点仅同步已完成 `deliverable` 的高信噪比节点，按 `index.md` / `math-*.md` / `arch-*.md` / `lab-*.md` 分层，剔除全部本地草稿与待办框；
+7. **DAG 与大文件门禁**：`status` 严格限于 `todo | learning | mastered`，同层 ≤ 4 卡、零悬空依赖，严禁提交 `.nsys-rep` / 模型权重；
+8. **三连 CI + 目视验收**：在 `kanzaler123.github.io` 跑通 `npm run build:dag`、`npm run check`、`npm run build` 零报错，并在浏览器确认公式、表格、Mermaid 与中英文切换无截断。
+
 ## 4. 融通精讲：开源书 × 公开课 × 标杆源码 × 论文合流
 
 ### 4.1 多源知识融通（统一视角与关键洞察）
@@ -299,39 +400,56 @@ if __name__ == "__main__":
 | 本库官方发布契约 | **publish-to-site.md** | 本地工作台向 `kanzaler123.github.io` 单向蒸馏、多 Tab 划分与 DAG CI 门禁 | `templates/publish-to-site.md` |
 
 ## 5. 知识掌握清单
-- [ ] 压测报告完整披露软硬件环境快照、负载分布、Warmup 剔除比例与多轮重复置信区间
-- [ ] 完成至少 3 个递进阶段的严格单变量消融表（`B0 -> O1 -> O2 -> O3`），同步给出代价指标与 Eval 质量护栏
-- [ ] 具备三层瓶颈证据链（`nsys`/`torch.profiler` 视图、推理引擎 `/metrics`、OTel 端到端耗时瀑布图）
-- [ ] 精选 8~14 个已完成 `deliverable` 的高含金量节点规划好展示站 Track 拓扑（每层 ≤ 4 卡、零环）
-- [ ] 按 `index.md` / `math-*.md` / `arch-*.md` / `lab-*.md` 完成单向蒸馏，剔除全部本地草稿与大体积二进制文件
-- [ ] 在 `kanzaler123.github.io` 成功通过 `npm run build:dag`、`npm run check`、`npm run build` 零报错
-- [ ] 在站点首页 `site.ts` 挂出融合项目代表作卡片，并目视检查中英文切换、公式与代码块无截断
+- [ ] `[L1]` 理解为何压测只报 Mean 会严重掩盖长尾、为何 GPU 微基准必须显式同步并剔除前 10% Warmup
+- [ ] `[L1]` 压测报告完整披露软硬件环境快照、负载分布（Closed-Loop vs Open-Loop）、Warmup 剔除比例与 P50/P95/P99 + 95% Bootstrap CI
+- [ ] `[L1]` 能清晰区分 TPOT（整条均值）与 ITL（逐 Token 间隔），并解释为何必须用 ITL P99 抓出长 Prompt 抢占卡顿
+- [ ] `[L2]` 完成至少 3 个递进阶段的严格单变量消融表（`B0 -> O1 -> O2 -> O3`），每行同步披露代价指标与 `pass@1` / `pass^3` 质量护栏
+- [ ] `[L2]` 具备三层瓶颈证据链（L1 `nsys`/`torch.profiler` 视图、L2 推理引擎 `/metrics`、L3 OTel 端到端五桶瀑布图）并讲透至少 1 个反直觉排错案例
+- [ ] `[L2]` 理解协调遗漏（Coordinated Omission）的物理成因，能使用 Open-Loop 泊松发压测出真实 Goodput 曲棍球棒拐点
+- [ ] `[L2]` 精选 8~14 个已完成 `deliverable` 的高含金量节点规划好展示站 Track 拓扑（每层 ≤ 4 卡、零环、零悬空依赖）
+- [ ] `[L2]` 按 `index.md` / `math-*.md` / `arch-*.md` / `lab-*.md` 完成单向蒸馏，剔除全部本地草稿、待办框与大体积二进制文件
+- [ ] `[L3]` 在 `kanzaler123.github.io` 成功通过 `npm run build:dag`、`npm run check`、`npm run build` 零报错，并在首页 `site.ts` 挂出代表作卡片
+- [ ] `[L3]` 能按“Baseline 病理 → Profiler 归因 → 控制变量消融 → 已知边界与 10× 演进”四幕式结构写出高信噪比技术复盘并从容应答面试深挖
 
 ## 6. 动手 Lab / 实战任务
 
 > **内置 Red→Green Kata 速跑（Tier 0 纯 CPU）**：先跑 `python scripts/run-labs.py --node capstone-bench` 观察红灯（`TODO`），在 `labs/exercise.py` 实现 P50/P95/P99 分位统计、Bootstrap 95% 置信区间、质量回归门禁与 Markdown 消融表生成器直到全绿，再用 `--mode bugs` 复现未剔除预热与隐瞒质量回退事故（参考实现见 `labs/solution.py`）。
+
+### Kata 验收契约表（Contract Matrix）
+
+| 验证环节 | 入口命令 / 文件 | 核心不变量与通过门槛 | 故障注入对照（`--mode bugs`） |
+| :--- | :--- | :--- | :--- |
+| Tier 0 Red→Green Kata | `python scripts/run-labs.py --node capstone-bench` | 自动剔除前 10% Warmup；精确输出 P50/P95/P99 与确定性 Seed Bootstrap 95% CI；质量下滑超阈值时触发 `BLOCK_QUALITY_REGRESSION` | 未剔除冷启动尖刺污染 P99；忽略通过率暴跌静默放行劣质优化 |
+| Lab 1 端到端消融复盘 | `./labs/benchmark-report.md` | 4 组单变量消融（每组 $\ge 50$ 条有效请求）、95% CI、三层 Trace 证据、$\ge 1$ 处反直觉瓶颈与一键复现脚本 | 缺环境版本快照、只报 Mean、缺代价列 |
+| Lab 2 展示站蒸馏验收 | `kanzaler123.github.io` CI 三连 | `build:dag` + `check` + `build` 全 0 报错；外部工程师 3 分钟内直击痛点/公式/消融/Trade-off | 手写 `status: locked`、同层 $> 4$ 卡或把本地草稿原样搬运 |
 
 ### Lab 1：产出《融合项目端到端压测与瓶颈复盘报告》
 - **执行步骤**：对你在 `capstone-build` 落地的项目跑完 4 组单变量消融（每组不少于 50 条有效请求，记录原始 JSONL），用第 3 节脚本生成统计汇总表，并结合 `nsys` / `/metrics` / OTel Trace 写出一份完整的复盘文档保存在 `./labs/benchmark-report.md`。
 - **定量验收标准**：报告同时覆盖 **P50/P95/P99、95% CI、至少 1 处反直觉瓶颈发现（附优化前后证据对比）**，且附一键复现压测命令脚本。
 
 ### Lab 2：完成 `kanzaler123.github.io` 蒸馏同步与上线验收
-- **执行步骤**：按 `templates/publish-to-site.md` 将融合项目及核心技术沉淀蒸馏写入 `kanzaler123.github.io/src/content/tracks/`，更新首页 `site.ts` 代表作链接；运行 `npm run build:dag && npm run check && npm run build`，随后 `npm run dev` 在浏览器逐页检查。
+- **执行步骤**：按 `templates/publish-to-site.md` 将融合项目及核心技术沉淀蒸馏写入 `kanzaler123.github.io/src/content/tracks/`，更新首页 `site.ts` 代表作链接；运行 `npm run build:dag`、`npm run check`、`npm run build`，随后 `npm run dev` 在浏览器逐页检查。
 - **验收标准**：全部构建与类型检查零报错、零悬空依赖；任意打开一篇蒸馏后的文章，外部工程师在 **3 分钟内**能清晰看到“痛点 → 架构图 → 定量公式 → 实测消融表 → Trade-off”。
+
+### 进阶挑战任务（Stretch Challenges）
+
+- **`[S1]` Open-Loop vs Closed-Loop 协调遗漏对照实验**：用纯 Python 写一个支持双模式的异步发压器向同一模拟服务发压（设定服务处理能力 10 QPS、每 20 条有 1 条 1.5 s 慢请求），对比 Closed-Loop（10 并发）与 Open-Loop（9.5 QPS 泊松到达）测出的 P99 延迟差距，亲眼见证协调遗漏如何把 2,000 ms 队列伪装成 400 ms。
+- **`[S2]` 自动 Goodput 曲棍球棒拐点绘图脚本**：对 Open-Loop 扫频数据（4/8/12/16/20 QPS）自动标出 `TTFT P95 <= 500 ms` 与 `ITL P99 <= 50 ms` 的双达标红线，输出可直嵌展示站 `lab-ablation.md` 的 SVG/Mermaid 曲线与安全容量结论。
+- **`[S3]` 蒸馏自动化预检脚本**：写一个本地 pre-flight 检查器，扫描待同步到展示站的目录，自动拦截含 `status: locked`、`- [ ]` 本地勾选清单、大于 5 MB 的二进制文件以及标题超长等常见 CI 违约项。
 
 ## 7. 过关自检题（含折叠参考要点）
 
-1. **为什么压测只报平均延迟（Mean）在 AI Infra 面试中会被直接扣分？Open-Loop（泊松到达）与 Closed-Loop（固定并发）压测各适合测什么？**
+1. **`[L1]` 为什么压测只报平均延迟（Mean）在 AI Infra 面试中会被直接扣分？Open-Loop（泊松到达）与 Closed-Loop（固定并发）压测各适合测什么？**
 
 <details><summary>参考思路与定量要点</summary>
 
-- **平均值掩盖长尾**：推理与多轮 Agent 负载高度右偏（少量长上下文 Prefill 或慢沙箱就会拖垮尾部），SLA 考核永远看 **P95 / P99 TTFT 与 TPOT** 以及 **Goodput**（同时满足 TTFT 与 TPOT SLO 的有效 QPS）。
-- **Closed-Loop（固定并发 N）**：适合摸清系统最大饱和吞吐（Saturation Throughput）和显存极限，但存在“协调遗漏（Coordinated Omission）”——后端变慢会自动压低发压速率，容易低估排队延迟。
-- **Open-Loop（固定泊松到达率 $\lambda$ QPS）**：真实还原线上突发流量下的排队雪崩拐点，是评估尾延迟与过载保护的黄金标准。
+- **平均值掩盖长尾**：推理与多轮 Agent 负载高度右偏（少量长上下文 Prefill 或慢沙箱就会拖垮尾部；98 条 20 ms + 2 条 2,000 ms 均值仅 59.6 ms 但 P99 达 2,200 ms），SLA 考核永远看 **P95 / P99 TTFT 与 ITL/TPOT** 以及 **Goodput**（同时满足 TTFT 与 TPOT SLO 的有效 QPS）。
+- **Closed-Loop（固定并发 N）**：适合摸清系统最大饱和吞吐（Saturation Throughput）和显存极限，但存在“协调遗漏（Coordinated Omission）”——后端变慢会自动压低发压速率，严重低估真实排队延迟。
+- **Open-Loop（固定泊松到达率 $\lambda$ QPS）**：真实还原线上突发流量下的排队雪崩拐点（Hockey Stick），是评估尾延迟与过载保护的黄金标准。
 
 </details>
 
-2. **假设你的消融表显示开启 `O2`（XGrammar）后端到端 P50 总耗时降了 22%，但纯 Decode 吞吐降了 3%，你怎么向面试官合理解释这两个看似矛盾的数字？**
+2. **`[L1]` 假设你的消融表显示开启 `O2`（XGrammar）后端到端 P50 总耗时降了 22%，但纯 Decode 吞吐降了 3%，你怎么向面试官合理解释这两个看似矛盾的数字？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -341,7 +459,16 @@ if __name__ == "__main__":
 
 </details>
 
-3. **为什么从本地工作台同步到 `kanzaler123.github.io` 必须坚持“单向蒸馏”并拆成多 Tab 子笔记，而不是直接把本地目录 `cp -r` 过去？**
+3. **`[L2]` 为什么流式 LLM 推理压测中，单靠 TPOT（Time Per Output Token）可能会完全漏掉严重的卡顿事故？ITL（Inter-Token Latency）如何弥补这一盲区？**
+
+<details><summary>参考思路与定量要点</summary>
+
+- **TPOT 的摊平效应**：$\text{TPOT} = (t_{\text{end}} - t_{\text{first}}) / (N_{\text{out}} - 1)$ 是整条回复的平均单字耗时。若生成 250 个 Token 期间遭遇一次 800 ms 的长 Prompt 抢占或 GC 冻屏，均摊到 TPOT 上仅增加 `3.2 ms`，监控面板完全绿灯；
+- **ITL 捕捉瞬时毛刺**：ITL 记录每相邻两个流式 Chunk 之间的瞬时时间差，其 **P99（815 ms）** 能立刻精准暴露 Chunked Prefill 粒度过大、KV 抢占或 Python 主循环卡顿，是流式用户体验与调度器健康的真实听诊器。
+
+</details>
+
+4. **`[L2]` 为什么从本地工作台同步到 `kanzaler123.github.io` 必须坚持“单向蒸馏”并拆成多 Tab 子笔记，而不是直接把本地目录 `cp -r` 过去？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -350,12 +477,40 @@ if __name__ == "__main__":
 
 </details>
 
-4. **在 `kanzaler123.github.io` 同步节点后运行 `npm run build:dag` 报错，最常见的 3 类违约原因是什么？**
+5. **`[L2]` 在 `kanzaler123.github.io` 同步节点后运行 `npm run build:dag` 报错，最常见的 3 类违约原因是什么？**
 
 <details><summary>参考思路与定量要点</summary>
 
 - ① **悬空依赖或循环依赖**：`prereqs` 中写了拼错的节点 `id`、跨 Track 的 `id`，或两个节点互相前置成环。
 - ② **Frontmatter 契约违规**：手写了 `status: locked` / `unlocked`（只允许 `todo | learning | mastered`），或缺失 `stageOrder` / `order` / `deliverable` 必填字段。
 - ③ **布局越界**：同一 `stageOrder` 行下塞了超过 4 个节点，或中英文标题过长导致卡片截断。
+
+</details>
+
+6. **`[L3]` 在做单变量消融实验时，为什么不能只跑一次取 P50 对比就宣布“新版本快了 4%”？Bootstrap 95% 置信区间与质量回归门禁各自发挥什么不可替代的作用？**
+
+<details><summary>参考思路与定量要点</summary>
+
+- **Bootstrap 95% CI 区分信号与噪声**：GPU 频率微调、后台内核调度与并发到达随机性会天然引入 2%–5% 的单次波动；通过对有效稳态样本执行 500+ 次有放回重采样计算 95% CI，只有当新旧版本的置信区间无明显重叠（或独立多 Seed 成对差值置信区间严格大于 0）时，才能在统计上确信提速真实可复现；
+- **质量回归门禁守住帕累托底线**：纯速度指标无法识别“通过截断上下文、削减思考步数或损坏采样分布换来的伪提速”；绑定确定性回归集的 `pass@1` 与 `pass^3`（对单次掉点呈立方级放大！）能在 CI 阶段第一时间阻断“变快却变蠢”的劣质改动。
+
+</details>
+
+7. **`[L3 · Staff 系统架构追问]` 假设团队花 3 周将线上 70B 多轮 Agent 集群从 `vLLM BF16` 迁移到 `SGLang FP8 + XGrammar + LMCache DRAM 卸载`，老板要求你在全量放量前提交一份无懈可击的《上线验收与压测评审报告》。请分三轮设计这套端到端验收实验（负载与指标设计、三层归因与反例排查、灰度放量与回滚护栏）。**
+
+<details><summary>参考思路与 Staff 三轮深度回答要点</summary>
+
+- **第 1 轮（科学对照实验与统计口径设计）**：
+  - **强基线对齐**：锁定完全一致的物理机、驱动/CUDA 与真实线上采样脱敏回放的多轮流量（保留真实输入/输出长尾分布与 1–10 s 工具等待分布），剔除前 10% Warmup；
+  - **分层递进消融**：拆分为 `B0 (BF16)` → `O1 (+FP8)` → `O2 (+XGrammar)` → `O3 (+LMCache DRAM)`，每档分别跑 Closed-Loop 摸饱和显存上限 + **Open-Loop 泊松扫频（0.5× / 1.0× / 1.5× 峰值 QPS）**，输出含 **TTFT/ITL/TPOT P50/P95/P99 + 95% Bootstrap CI + Goodput + USD/1M tok** 的总表；
+  - **质量硬门槛**：在 200 题线上回放确定性 Eval 上联合核验 **首跳合规率（→ 100%）、`pass@1`（波动 $< 1\%$）与 `pass^3`（绝不允许显著下滑）**，专门检查 FP8 量化在复杂代码/长上下文针尖检索（NIAH）上是否引入静默掉点。
+- **第 2 轮（三层证据链与潜在暗礁主动核查）**：
+  - **L1 `nsys` 证据**：确认 XGrammar CPU 掩码线程完全藏进 GPU Forward 窗口、无同步停顿，且 LMCache PCIe 异步传输与计算流重叠；
+  - **L2 `/metrics` 证据**：确认多轮 `prefix_cache_hit_rate` 与 DRAM 命中率按预期抬升、`num_preemptions_total` 在高并发下归零、无 Grammar 编译缓存雪崩；
+  - **L3 OTel 瀑布证据**：给出 P50 与 P99 两条端到端 10 轮瀑布前后对比图，诚实披露所有代价项（如每台宿主机多占 180 GB Host RAM、XGrammar 首次编译 45 ms）。
+- **第 3 轮（灰度放量、实时观测与一键回滚护栏）**：
+  - 采用 **1% 影子流量（Shadow Compare）→ 5% → 25% → 100%** 四阶段灰度：影子阶段离线比对输出合法率、截断率与异常死循环比例；
+  - 线上设置三条自动回滚红线（任一触发 2 分钟内自动切回 BF16 基线）：① `ITL P99 > 60 ms` 或 `TTFT P99` 劣化 $> 15\%$；② 工具调用异常/空回复率上升 $> 0.5\%$；③ 宿主机内存水位 $> 85\%$ 或 GPU 发生 OOM/Xid 告警；
+  - 全量上线后将核心压测报告与架构权衡单向蒸馏沉淀为团队工程 RFC 与公开展示站案例。
 
 </details>

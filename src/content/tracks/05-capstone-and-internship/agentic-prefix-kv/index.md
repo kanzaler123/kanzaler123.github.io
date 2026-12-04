@@ -38,6 +38,16 @@ print(f"有缓存总 Prefill: {with_cache_tokens:,} tokens (省下 {saved_pct:.1
 
 > 接下来进入 `§1` 与 `§2`，你将看到工业界如何用 RadixAttention、Continuum TTL、LMCache 与前缀感知路由把这套“留座与保温台”机制做到毫秒级。
 
+### 0.4 初学者常见误区（Myth vs Reality）
+
+| 常见误区（Myth） | 工程真相（Reality） |
+| :--- | :--- |
+| **误区 1**：上下文快超长时，每轮滑窗扔掉最早的一条旧消息（FIFO Rolling Eviction）最省 Token 且不影响缓存。 | **缓存毁灭者！** 每轮把最早消息从前面踢掉会让第 `0` 个 Token 之后的所有下标集体左移，导致整条历史的链式 Block Hash 与 Radix Tree 路径 **100% 失效重算**！正确做法是保持严格 **Append-Only**，逼近上限时仅在显式 **Compaction Checkpoint** 一次性折叠历史。 |
+| **误区 2**：工具执行期间（比如 `pytest` 跑 8 秒）把 Agent 的 KV 死锁在 GPU HBM 里，用户体验一定最好。 | 若高并发下几十条正在等外部 API/沙箱的 Agent 把 90% HBM 全钉死不放，新到达的活跃请求就会被迫排队数秒（队头阻塞 HoL Blocking）！必须通过 **Continuum 动态有界 TTL** + **LMCache 异步卸载至 Host DRAM** 在保活与并发间寻优。 |
+| **误区 3**：既然 Host DRAM 便宜容量大，无论多短的上下文，卸载到内存肯定都比 GPU 重算更划算。 | 当序列很短（如 $S \le 512$）时，GPU 一次 Prefill 重算仅耗 `15–25 ms`，而 PCIe 卸载+回载元数据同步就花 `12–15 ms` 还会抢占 PCIe 通道——只有当 **$T_{\text{swap}} \ll T_{\text{recomp}}$（通常 $S \ge 2\text{K}$）** 时分层卸载才具备压倒性收益！ |
+| **误区 4**：RAG 每次从向量库检索出 5 段文档拼进 Prompt，只要开了 SGLang RadixAttention 就能自动复用每段文档的 KV。 | 传统 Prefix Cache 要求从第 0 个 Token 起严格连续匹配；一旦检索组合或排序变化，第 2–5 段文档的前缀全部改变导致 0% 命中！非前缀文档块复用必须依赖 **CacheBlend**（浅层 HKVD 探测 + 仅重算 Top-15% 高偏差 Token）。 |
+| **误区 5**：工具定义 JSON 的键顺序或动态发现的 MCP 工具列表顺序变化，语义完全一样所以不影响推理引擎性能。 | 底层 Prefix Cache 认的是 **严格逐字节一致的 Token ID 序列**，不理解 JSON 语义等价！工具列表乱序或动态时间戳置顶都会直接把 Prefix Cache 命中率从 90%+ 打归零。 |
+
 ## 1. 为什么必须解决它？（第一性原理与真实痛点）
 
 设想一个 20 轮 Coding Agent：初始 System Prompt + Tool Schemas 占 $P_0 = 4096$ tokens，每轮新增推理与工具输出 $\Delta = 512$ tokens。若推理引擎每次都从头 Prefill，总 Prefill 计算量呈二次方增长：
@@ -116,6 +126,71 @@ $$
 2. **动态尾置**：当前时间、步数计数器、临时工作目录状态只能追加在最新一条 User/Tool Message 末尾，绝不回改历史消息。
 3. **严格 Append-Only**：禁止在每轮顺手删改中间旧轮次；上下文逼近窗口上限时，仅在显式 **Compaction Checkpoint** 一次性折叠历史，让后续多轮重新稳定命中新前缀。
 4. **工具输出截断幂等**：超长 stdout 必须在入史前一次性截断落盘，避免前后两轮对同一条历史输出做不同截断。
+
+### 2.5 端到端手算案例（Worked Numerical Walkthrough）
+
+以一个真实的 **20 轮 Coding Agent 任务（$P_0 = 4096$ 静态系统规则+工具 Schema，每轮新增 $\Delta = 512$ Tokens，每轮调用 `pytest` 沙箱耗时 $T_{\text{wait}} = 3.5\text{ s}$）** 运行在 **1×RTX 4090（150 TFLOPS FP16 有效算力、PCIe Gen4 x16 有效 $22\text{ GB/s}$）** 上的 **Qwen2.5-7B-Instruct（FP16，$L=28, n_{\text{kv}}=4, d_h=128 \Rightarrow b_{\text{kv}} = 56\text{ KB/tok}$）** 为例，逐轮算穿三笔硬账：
+
+1. **手算一：20 轮 Prefill 算力黑洞对比**
+   - **无缓存（或头部注入动态时间戳破坏缓存）**：
+
+     $$
+     \text{Tokens}_{\text{no-cache}} = 20 \times 4096 + \frac{20 \times 19}{2} \times 512 = 81{,}920 + 97{,}280 = \mathbf{179{,}200\text{ Tokens}}
+     $$
+
+   - **严格 Append-Only + Prefix Cache 命中**：仅首轮算 4096、后续 19 轮各算 512 新增后缀：
+
+     $$
+     \text{Tokens}_{\text{cached}} = 4096 + 19 \times 512 = \mathbf{13{,}824\text{ Tokens}}
+     $$
+
+   - **直接削减 $92.3\%$（$13.0\times$）的 Prefill 算力**！按单张 4090 算力折算，整条 20 轮任务累计纯 Prefill 时间从 **`18.1 秒`** 暴跌至 **`1.4 秒`**！
+
+2. **手算二：第 15 轮工具等待期（$S = 4096 + 15 \times 512 = 11{,}776\text{ Tokens}$）三策略精确对比**
+   - 单条 KV 体积：$M_{\text{kv}} = 11{,}776 \times 56\text{ KB} = \mathbf{0.644\text{ GB}}$；
+   - **策略 A（HBM Pin 留座 3.5 s）**：恢复延迟 `0 ms`，占用 HBM 显存-时间积 $= 0.644 \times 3.5 = 2.25\text{ GB}\cdot\text{s}$（若显存水位 $< 65\%$ 最优；若 32 并发同时等待吃掉 `20.6 GB` 直接打爆 4090 显存！）；
+   - **策略 B（LMCache 异步卸载至 Host DRAM）**：PCIe 回载耗时 $T_{\text{swap}} = 12\text{ (调度)} + \frac{0.644}{22} \times 1000 = \mathbf{41.3\text{ ms}}$，释放 100% HBM 坑位给其他活跃 Decode 请求；
+   - **策略 C（直接驱逐并重算 11,776 Prefill）**：$T_{\text{recomp}} = \frac{2 \times 7.6\text{B} \times 11{,}776}{150\text{T}} \approx \mathbf{1{,}193\text{ ms}}$（比 DRAM 换入足足慢 **$28.9\times$**！）；
+   - **反例拐点（短序列 $S = 256$）**：$M_{\text{kv}} = 14\text{ MB}$，$T_{\text{swap}} \approx 12.6\text{ ms}$ 而 $T_{\text{recomp}} \approx \mathbf{25.9\text{ ms}}$——此时为了省 13 ms 占用 DRAM 索引与 PCIe 队列反而不值，直接丢弃重算更干净！
+
+### 2.6 Agentic KV 全栈协同决策树与权衡矩阵
+
+```mermaid
+flowchart TD
+    START["多轮 Agent / RAG 推理 KV 协同设计"] --> C1["第 1 层 (上层契约): ContextCompiler 固化四纪律<br/>静态置顶 + 工具字典序 + 动态尾置 + 周期 Compaction"]
+    C1 --> Q1{"跨请求复用形态是 严格前缀共享 还是 动态拼接 RAG Chunk?"}
+    Q1 -->|"动态多文档块乱序拼接"| CB["启用 CacheBlend 非前缀融合<br/>浅层 HKVD 探测 + 仅重算 Top-15% 高偏差 Token"]
+    Q1 -->|"多轮连续前缀 / 树形分支 (ToT)"| Q2{"工具等待期 T_wait 与 GPU HBM 水位情况?"}
+    Q2 -->|"HBM 宽裕 (<65%) 且 T_wait <= 2s"| TTL["单机 RadixAttention + Continuum 有界 KV TTL 保活<br/>0ms 恢复, 显著压低端到端 JCT"]
+    Q2 -->|"HBM 超售 (>=75%) 且长上下文 S >= 2K"| TIER["挂载 LMCache (HBM->DRAM) 或 Mooncake (集群 RDMA KV 池)<br/>PCIe/RDMA 回载比全量重算快 10x-30x"]
+    Q2 -->|"超短上下文 S < 1K"| DROP["直接丢弃重算 (避免小块搬运与元数据开销)"]
+    TTL --> RT["集群入口必配: Bounded-Load Prefix-Aware Router / Parrot DAG 聚合"]
+    TIER --> RT
+```
+
+| 协同层次 | 关键瓶颈 | 标杆方案 | 失效边界 / 反面教材 |
+| :--- | :--- | :--- | :--- |
+| **上层 Context 编译** | 头部时间戳/滑窗导致缓存归零 | 静态置顶 + 锚点 Compaction | 每轮 FIFO 滑窗扔最早消息（0% 命中） |
+| **引擎内缓存与调度** | 多会话交替引发 LRU 缓存抖动 | SGLang Radix + LPM + Continuum TTL | 纯 FCFS 或无界过长 TTL 引发 HoL 阻塞 |
+| **分级卸载与跨机池** | 单卡 HBM 装不下高并发等待 KV | LMCache (DRAM) / Mooncake (RDMA) | 短上下文（$<1\text{K}$）或 PCIe 拥塞强卸 |
+| **非前缀 RAG 融合** | 检索块顺序变化令 Prefix Cache 失效 | CacheBlend (HKVD Top-15% 重算) | 强行 0% 重算导致跨块注意力精度崩塌 |
+
+### 2.7 生产级排障实录（Production War Stories & Debugging Playbook）
+
+#### 事故一：长程 Coding Agent 跑到第 12 轮后，TTFT 突然从 120 ms 暴涨到 1.4 秒，缓存命中率直线归零！
+- **现场症状**：前 11 轮多轮对话极其丝滑，`prefix_cache_hit_rate` 稳定在 `92%`；但只要会话超过 12 轮，每一轮的缓存命中率骤降为 `0%`，GPU Prefill 利用率瞬间拉爆。
+- **排查根因**：翻看 Agent 框架 `memory.py` 找到“聪明过头”的上下文截断代码：`while token_count(msgs) > 12000: msgs.pop(1)`！第 12 轮起触发了**滑窗逐轮丢弃最早对话**，导致第 12、13、14 轮的前缀起始点每轮都在往左滑动，把所有后继块哈希全部震碎！
+- **根治方案**：废除每轮滑窗，改为 **双水位锚点 Compaction**——平时严格 Append-Only 涨到 `14K` 高水位，触发一次摘要压缩把中间历史折叠成固定摘要块回落到 `6K` 低水位，随后第 13–22 轮再次稳定保持 **90%+** 的高命中率！
+
+#### 事故二：接入动态 MCP 工具市场后，同一用户的多轮对话缓存命中率从 88% 跌到 15%
+- **现场症状**：Agent 没有任何时间戳放头部，也严格 Append-Only，但接完 MCP 动态工具发现后，生产 `prefix_cache_hit_rate` 从 88% 惨跌至 15%。
+- **排查根因**：抓包比对同一会话连续两轮发给 vLLM 的原始 JSON 请求发现——MCP 服务端返回的工具字典列表每次按哈希表遍历顺序随机排列（第 1 轮 `[read_file, run_bash]`，第 2 轮变成 `[run_bash, read_file]`），且 `json.dumps` 未传 `sort_keys=True`！位置 `0` 附近的工具 Schema 每次字节顺序都在抖动，直接打碎整条前缀树！
+- **根治方案**：在 `ContextCompiler` 中固化**规范化序列化契约**：所有 Tool Schemas 按 `tool.name` 字典序排序，所有 JSON 参数描述强制 `json.dumps(..., sort_keys=True, separators=(",", ":"))`，并在 CI 中对连续两轮序列化前缀做逐字节哈希断言，命中率立刻回升至 `91%`！
+
+#### 事故三：盲目把 Continuum KV TTL 调到 30 秒，高并发压测时全集群排队 TTFT 飙升 6×！
+- **现场症状**：团队为了彻底消灭长耗时代码构建（平均 12 秒）带来的 KV 重算，给等待工具的 Agent 设了固定 `TTL = 30s` 钉驻 GPU HBM；结果一上 64 并发压测，虽然重算率降到了 0%，新请求的排队 TTFT 却暴涨到 8 秒，端到端完成时间（JCT）反而更差。
+- **排查根因**：64 个并发里有 45 个都在等沙箱，30 秒长 TTL 把 95% 的 GPU HBM 死死占成“闲置停尸房”，剩下 5% 显存连 2 个活跃请求的 Prefill 都塞不下，触发严重队头阻塞！
+- **根治方案**：改用 **动态短 TTL（如 2–3 秒兜底微等待）+ 超过 3 秒自动通过 LMCache 异步卸载至 Host Pinned DRAM**，同时把 HBM 水位高于 80% 设为提前触发卸载硬阈值，既免去了重算又把端到端 JCT 压低 **44%**！
 
 ## 3. 工程实战与最小可运行代码
 
@@ -207,6 +282,25 @@ if __name__ == "__main__":
     # asyncio.run(benchmark("stable"))
     # asyncio.run(benchmark("bust_timestamp"))
 ```
+
+**预期定量输出对照表（`Qwen2.5-7B-Instruct` FP16 · 单卡 RTX 4090 · `concurrency=16, turns=10, tool_wait=2.0s`）**：
+
+| 实验模式 | Prefix Cache 命中率 | Warm Turn P50 TTFT | Warm Turn P95 TTFT | 端到端多轮总耗时变化 |
+| :--- | :---: | :---: | :---: | :--- |
+| **1. 关闭 Prefix Cache** | `0.0%` | `~420 ms` | `~680 ms` | 基线（92% 算力浪费在重复 Prefill） |
+| **2. 开启缓存 + `bust_timestamp`** | **`0.0%`** (灾难!) | `~430 ms` | `~700 ms` | 头部 1 字节时间戳彻底打废全部缓存 |
+| **3. 开启缓存 + `stable` (Append-Only)** | **`85% – 94%`** | **`~55 ms`** (**降 87%**) | **`~95 ms`** (**降 86%**) | Warm Turn 仅算末尾增量，单卡并发容量翻倍 |
+| **`kv_lifecycle_advisor` (`S=16K` vs `S=256`)** | — | `16K`: Swap `53 ms` vs Recomp `1,659 ms` | `256`: Swap `12.6 ms` vs Recomp `25.9 ms` | 长上下文强推 DRAM 卸载，超短上下文直接丢弃重算 |
+
+**Agentic Prefix & KV 协同上线前 8 项工程检查清单**：
+1. 在 `ContextCompiler` 中写死静态前置、工具列表字典序、`json.dumps(sort_keys=True)` 与动态信息尾置四条铁律；
+2. 禁止在长对话中使用每轮 FIFO 滑窗踢最早消息，统一改为高/低双水位锚点周期 Compaction；
+3. 超长工具 stdout/stderr 在首次写入轨迹前一次性幂等截断落盘，绝不在后续轮次动态改写历史 Observation；
+4. 多副本集群必须部署 Bounded-Load Prefix-Aware 路由（透传 `session_prefix_hash`），并监控全群 `prefix_cache_hit_rate >= 80%`；
+5. 根据实测沙箱等待分布与 HBM 水位配置动态有界 **Continuum KV TTL**（防止长 TTL 把 HBM 锁死引发队头阻塞）；
+6. 当并发等待 KV 超过单卡 HBM 预算且上下文 $S \ge 2\text{K}$ 时，接入 **LMCache（Pinned DRAM）** 或 **Mooncake（RDMA 池）** 分层卸载；
+7. 面向多文档动态拼接 RAG 场景，评估引入 **CacheBlend（HKVD Top-15% 重算）** 替代传统失效的 Prefix Cache；
+8. 在 CI 回归测试中固定加入“多轮连续前缀逐字节哈希稳定校验”与“头部篡改敏感度探针”，杜绝业务迭代无意破坏缓存。
 
 ## 4. 融通精讲：开源书 × 公开课 × 标杆源码 × 论文合流
 
@@ -316,17 +410,28 @@ if __name__ == "__main__":
 | 前沿论文总目 | **Awesome-KV-Cache-Management** | KV 驱逐、压缩、卸载、共享与 PD 分离全景分类追踪 | [`TreeAI-Lab/Awesome-KV-Cache-Management`](https://github.com/TreeAI-Lab/Awesome-KV-Cache-Management) |
 
 ## 5. 知识掌握清单
-- [ ] 能定量推导 $T$ 轮 Agent 无前缀缓存时的 $O(T^2\Delta)$ Prefill 计算膨胀系数
-- [ ] 能对比 vLLM APC（固定 Block Hash）与 SGLang RadixAttention（变长前缀树 + LPM 调度）的底层差异与边界场景
-- [ ] 能手算任意 GQA 模型在给定上下文长度 $S$ 下的单条 KV 显存占用、PCIe 卸载耗时与 Prefill 重算耗时
-- [ ] 理解工具等待期 HBM Pin、CPU DRAM 卸载（LMCache）、分布式 KV 池（Mooncake）与丢弃重算四者的适用边界
-- [ ] 掌握多实例 Prefix-Aware Routing 的热点成因及 Bounded-Load / 队列长度联合打分防雪崩机制
-- [ ] 掌握上层 `ContextCompiler` 四条缓存友好契约（静态置顶、动态尾置、Append-Only、幂等截断）
-- [ ] 完整跑通单卡 SGLang/vLLM 并发压测并保留前后对比数据表与监控日志
+- [ ] `[L1]` 能定量推导 $T$ 轮 Agent 无前缀缓存时的 $O(T^2\Delta)$ Prefill 计算膨胀系数（如 20 轮浪费 92%+ 算力）
+- [ ] `[L1]` 掌握上层 `ContextCompiler` 四条缓存友好契约（静态置顶、工具字典序、动态尾置、Append-Only 与锚点 Compaction）
+- [ ] `[L1]` 能说出为什么每轮 FIFO 滑窗裁剪或头部注入动态时间戳会把 Prefix Cache 命中率打成 0%
+- [ ] `[L2]` 能对比 vLLM APC（固定 Block Hash）与 SGLang RadixAttention（变长前缀树 `_split_node` + 叶节点 LRU + LPM 调度）的底层差异
+- [ ] `[L2]` 能手算任意 GQA 模型在给定上下文长度 $S$ 下的单条 KV 显存占用、PCIe 卸载耗时与 Prefill 重算耗时，准确判断卸 DRAM vs 丢弃重算拐点
+- [ ] `[L2]` 理解工具等待期 Continuum Program 级调度与有界 KV Cache TTL 保活如何优化端到端多轮 JCT，以及长 TTL 的队头阻塞陷阱
+- [ ] `[L2]` 掌握多实例 Prefix-Aware Routing 的热点成因及 Bounded-Load / 队列长度联合打分防雪崩机制
+- [ ] `[L3]` 理解 CacheBlend 如何利用跨层高偏差一致性（浅层 HKVD 探测 + Top-15% 选择性重算 + 层间 I/O 重叠）破解非前缀 RAG 缓存难题
+- [ ] `[L3]` 深入对比 LMCache（HBM→DRAM→NVMe 分块异步 Connector）、Mooncake（全局 RDMA KVCache 池 + Early Rejection）与 Parrot（SemanticVariable DAG）
+- [ ] `[L3]` 能独立设计并压测集成了上层 `ContextCompiler`、底层 Radix/LMCache 与前缀路由的端到端高并发 Agent 推理架构
 
 ## 6. 动手 Lab / 实战任务
 
 > **内置 Red→Green Kata 速跑（Tier 0 纯 CPU）**：先跑 `python scripts/run-labs.py --node agentic-prefix-kv` 观察红灯（`TODO`），在 `labs/exercise.py` 实现链式前缀块哈希与 Continuum TTL 保活缓存直到全绿，再用 `--mode bugs` 观察头部时间戳失效与立即驱逐风暴（参考实现见 `labs/solution.py`）。
+
+### Kata 输入/输出验证契约
+
+| 核心验收模块 | 输入契约 | 必须通过的关键不变量 |
+| :--- | :--- | :--- |
+| **链式前缀块哈希匹配器** | Token 序列与固定 `block_size` | 严格依赖 `(parent_hash, block_tokens)`，第 0 块改动后所有后续块哈希 100% 变更失效 |
+| **Continuum KV TTL 保活管理器** | 工具停顿会话、HBM 容量上限、`ttl_s` | TTL 窗口内拒绝被常规 LRU 驱逐；超时或高水位告警时按序淘汰释放，显著降低多轮重算率 |
+| **故障注入对照（`--mode bugs`）** | 头部时间戳注入 / `TTL=0` 立即驱逐 | 清晰复现 0% 命中雪崩与高频重算退化 |
 
 ### Lab 1：单卡多轮 Agent 前缀缓存消融实验
 - **执行步骤**：在单张 NVIDIA GPU 上启动 SGLang（或 vLLM 开启 `--enable-prefix-caching`），使用第 3 节脚本配置 `concurrency=16, turns=10, tool_wait_s=2.0`，分别采集 3 组数据：① 关闭 Prefix Caching；② 开启 Prefix Caching + `stable` 模式；③ 开启 Prefix Caching + `bust_timestamp` 模式。同时从 `/metrics` 导出真实 `prefix_cache_hit_rate`。
@@ -336,9 +441,15 @@ if __name__ == "__main__":
 - **执行步骤**：将并发提升至 GPU KV Cache 显存容量的 **1.5×~2×**（拉长上下文或提高并发使纯 GPU 缓存发生频繁驱逐），对比「纯 GPU Radix/APC」与「挂载 `LMCache` 卸载等待期 KV 至 Host DRAM」两种配置下的 P95 TTFT、驱逐重算率与 PCIe 带宽利用率（`nvidia-smi dmon`）。
 - **定量验收标准（口径透明）**：记录清晰硬件环境（GPU 型号、PCIe 代际带宽、并发度与上下文长度），对比「纯 GPU 驱逐重算」vs「LMCache Host DRAM 卸载恢复」下的 P50/P95 TTFT 与重算比例变化，并验证实测 PCIe 搬运耗时与第 2.2 节一阶理论模型的偏差归因（如非 Pinned 拷贝、调度队列等待等）。
 
+### 进阶挑战（Stretch Challenges）
+
+- **`[S1]` 手写简化版 Radix Tree（含 `_split_node` 任意位置裂变与叶节点最小堆 LRU 驱逐）**：用 100 行纯 Python 实现 SGLang `radix_cache.py` 核心机制，插入 20 条共享多分支前缀的 ToT 轨迹，严格断言“任意父节点绝不早于子节点被驱逐”与 `lock_ref > 0` 不可驱逐不变量。
+- **`[S2]` 复现 CacheBlend 非前缀融合精度-速度权衡**：在本地用 `Qwen2.5-0.5B` 分别独立预计算 3 段文档的 KV Cache 后拼接，对比 `r = 0%`（直接复用不重算）、`r = 15%`（仅重算第 1 层偏差 Top-15% Token）与 `r = 100%`（全量 Prefill）三档的 TTFT 与输出 Logit 余弦相似度。
+- **`[S3]` 双水位锚点 Compaction vs FIFO 滑窗 30 轮缓存命中率仿真**：在本地模拟 30 轮长程 Coding Agent（窗口上限 16K），实测对比每轮 FIFO 滑窗与双水位 Compaction（14K→6K）的总 Prefill Token 消耗差额。
+
 ## 7. 过关自检题（含折叠参考要点）
 
-1. **为什么传统 Round-Robin 负载均衡在多实例 Agent 集群中会重创 TTFT？引入前缀感知路由后，如何防止“热点共享前缀”打爆单台机器？**
+1. **`[L1]` 为什么传统 Round-Robin 负载均衡在多实例 Agent 集群中会重创 TTFT？引入前缀感知路由后，如何防止“热点共享前缀”打爆单台机器？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -347,7 +458,7 @@ if __name__ == "__main__":
 
 </details>
 
-2. **当 Agent 等待代码沙箱执行 3 秒时，请用显存-时间积、PCIe 传输耗时、Prefill 重算耗时三个定量指标，说明何时留 GPU、何时卸 DRAM、何时直接丢弃？**
+2. **`[L1]` 当 Agent 等待代码沙箱执行 3 秒时，请用显存-时间积、PCIe 传输耗时、Prefill 重算耗时三个定量指标，说明何时留 GPU、何时卸 DRAM、何时直接丢弃？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -358,22 +469,59 @@ if __name__ == "__main__":
 
 </details>
 
-3. **SGLang 的 RadixAttention 相比 vLLM 基于固定 Block Hash 的 APC，在多分支探索与调度层有哪些结构性优势？**
+3. **`[L2]` SGLang 的 RadixAttention 相比 vLLM 基于固定 Block Hash 的 APC，在多分支探索与调度层有哪些结构性优势？**
 
 <details><summary>参考思路与定量要点</summary>
 
-- **变长共享与零碎片对齐**：Radix Tree 支持在任意 Token 位置裂变边节点，不受 `block_size=16` 边界对齐限制，面对 Tree-of-Thought / Best-of-N 频繁在句中分叉的场景利用率更高。
-- **调度协同（Cache-Aware Scheduling）**：RadixAttention 配合最长前缀优先（LPM）调度与树结构 LRU 驱逐，能把共享前缀的批次聚合在相邻时间片连续执行，显著减少高并发下的缓存抖动（Thrashing）。
+- **变长共享与零碎片对齐**：Radix Tree 支持在任意 Token 位置裂变边节点（`_split_node`），不受 `block_size=16` 边界对齐限制，面对 Tree-of-Thought / Best-of-N 频繁在句中分叉的场景利用率更高；且叶节点最小堆 LRU 保证公共祖先前缀永不早于子分支被踢出。
+- **调度协同（Cache-Aware Scheduling）**：RadixAttention 配合最长前缀优先（LPM）调度，能把共享前缀的批次聚合在相邻时间片连续执行，显著减少高并发下的缓存抖动（Thrashing），同时辅以防饥饿老化确保冷请求不被饿死。
 
 </details>
 
-4. **线上监控发现 Prefix Cache Hit Rate 从 88% 突然掉到 12%，但推理引擎版本和并发量都没变，你会按什么顺序排查上层 Agent Harness？**
+4. **`[L2]` 线上监控发现 Prefix Cache Hit Rate 从 88% 突然掉到 12%，但推理引擎版本和并发量都没变，你会按什么顺序排查上层 Agent Harness？**
 
 <details><summary>参考思路与定量要点</summary>
 
 - ① 检查 **System Prompt 头部** 是否被注入了动态字段（当前时间、随机 Request ID、动态检索片段）。
-- ② 检查 **Tool Schema 序列化顺序**：JSON 字典键顺序或动态加载的工具列表顺序是否每次请求发生变化。
+- ② 检查 **Tool Schema 序列化顺序**：JSON 字典键顺序或动态加载的 MCP 工具列表顺序是否每次请求发生变化。
 - ③ 检查 **Tokenizer 边界与 Chat Template**：是否在多轮拼接时重新渲染历史消息导致特殊分隔符或空白字符微调，造成第 1 个变更 Token 之后的全部块哈希失效。
 - ④ 检查 **滚动裁剪策略**：是否启用了“每轮滑窗丢弃最早 1 条消息”——滑窗会把前缀起点逐轮左移，导致整条历史 Prefix Hash 100% 失效！应改为固定锚点的周期性 Compaction。
+
+</details>
+
+5. **`[L2]` 为什么传统 Prefix Cache 在多文档检索 RAG 场景几乎完全失效？CacheBlend（EuroSys '25 Best Paper）凭什么只重算 15% 的 Token 就能几乎无损恢复精度并提速 2.2×–3.3×？**
+
+<details><summary>参考思路与定量要点</summary>
+
+- **失效根因**：RAG 每次从知识库动态挑出不同组合与顺序的文档块 $[D_A, D_B, D_C]$ 拼接进 Prompt；即便每个文档独立预计算过 KV，拼接后第 2、3 块不仅 RoPE 绝对位置变了，而且它们缺失了对前面文档块的**跨块交叉注意力（Cross-Chunk Attention）**，因此无法直接拼接使用，传统 Prefix Cache 只能从第 2 块起 100% 重算；
+- **CacheBlend 的两项核心洞见**：① 实证发现绝大部分 Token 的语义仅依赖块内局部上下文，只有约 **15% 的关键桥接 Token** 对跨块注意力高度敏感，且这批 **HKVD（High KV Deviation）Token 在各层高度重合**——只需在浅层（第 1–2 层）轻算一遍筛出偏差最大的 Top-15% Token，后续所有深层仅重算这 15% Token 并更新 KV；② 将第 $l+1$ 层预存 KV 从 DRAM/SSD 加载的 I/O 严格重叠在第 $l$ 层的 15% 选择性重算计算背后，实现精度近无损与 TTFT 暴降！
+
+</details>
+
+6. **`[L3]` 在多轮工具调用场景下，Continuum 为什么要把调度优化目标从传统的“单轮 TTFT”升维为“Program 级端到端 JCT（Job Completion Time）”？它与 Parrot 的 `SemanticVariable` DAG 调度有什么本质异同？**
+
+<details><summary>参考思路与定量要点</summary>
+
+- **Continuum 的 Program 视角**：多轮 Agent 用户真正关心的是“从下发编程任务到最终 15 轮做完出结果的总时长（JCT）”，而非某 1 轮孤立 TTFT。请求级调度器在工具停顿 3 秒时把热 KV 踢掉看似省了局部显存，却让整条 Program 反复重算、总 JCT 恶化数倍；Continuum 通过 `program_id` 追踪跨轮生命期并用自适应 **KV Cache TTL** 平衡留座收益与 HBM 排队成本；
+- **与 Parrot 的异同**：两者都打破了“应用无感底层、底层盲视工作流”的隔墙，但侧重点正交互补——**Continuum** 聚焦于**单条 Agent 跨时间停顿间隙的 KV 生命周期管理（纵向时间轴）**；**Parrot** 聚焦于**多 Agent 并发任务间共享 `SemanticVariable` 前缀的 DAG 拓扑聚合与关键路径优先调度（横向并发图）**，在生产复杂多 Agent 平台中两者可无缝叠加！
+
+</details>
+
+7. **`[Staff]` 跨栈架构设计三连追问：你要为公司 1,000 并发的在线多轮 Coding & Research Agent 平台设计一套 **Agent Harness × 底层推理引擎（32×H100 + 400G IB）** 端到端 KV 协同架构：平均任务 15 轮、单轮上下文从 8K 涨至 32K、每轮含 1 次 1–8 秒的沙箱测试或动态检索 4 段代码文档，目标全任务 JCT 压降 50%+ 且不爆 HBM。请回答三连追问：**
+   - **追问 A（上层 `ContextCompiler` 与下层接口契约）**：写出你强制上层所有 Agent 研发团队遵守的 5 条 Prompt 与工具编译硬规范，并说明如果业务方执意每次动态注入 4 段检索文档，如何划分“静态前缀区”与“动态 RAG 区”配合 CacheBlend / Prefix Cache？
+   - **追问 B（三级 KV 存储与 Continuum TTL 协同参数）**：32×H100 跑 70B-FP8，单条 24K 上下文 FP8 KV 约 `3.8 GB`，1,000 并发总 KV 高达 `3.8 TB`（远超全群可用 HBM ~1.4 TB！）。设计 **HBM（短 TTL）→ 本机 DRAM（LMCache）→ 跨机 RDMA 池（Mooncake）** 的三级升降级流转与容量账本。
+   - **追问 C（网关路由 + 压测验收与回归护栏）**：如何设计带 `program_id` 粘滞与 Bounded-Load 溢流的集群路由？在上线前你会构造哪 4 组自动化消融基准与 Prometheus 监控告警来确保这套复杂系统不会在上线一个月后静默退化？
+
+<details><summary>Staff 级三连参考架构要点</summary>
+
+- **追问 A（上层编译契约 + 动静分区）**：
+  - 5 条硬契约：① 静态 System Prompt + 按名字典序且 `sort_keys=True` 序列化的 Tool Schemas 绝对置顶；② 禁止头部注入时间/TraceID/步数（全部追加至末尾最新 User 消息）；③ 严格 Append-Only + 双水位锚点 Compaction（严禁每轮 FIFO 滑窗）；④ 工具超长输出入史前幂等一次性截断；⑤ 客户端请求头透传 `program_id`、`prefix_hash` 与预估工具等待类型；
+  - 动态 RAG 分区：将不变的静态仓库索引与多轮历史留在最前端吃满 100% Prefix Cache，将 4 段动态检索文档放在**历史之后、当前提问之前**（避免破坏前面 20K 历史缓存！），且对高频检索文档库启用 **CacheBlend 预计算块 KV + Top-15% 选择性融合**。
+- **追问 B（3.8 TB 三级 KV 升降级账本）**：
+  - 32×H100（4 机 × 8 卡）：总 HBM `2.56 TB`（扣模型/激活余 `~1.4 TB` 作 L1），每机配 `1–2 TB` 主机 DRAM（全群 `4–8 TB` 作 L2/L3 共享池，轻松装下 3.8 TB 且留 2× 余量！）；
+  - **流转策略**：① 工具返回 $< 1.5\text{ s}$ 且本卡 HBM $< 75\%$：靠 **Continuum 短 TTL** 钉驻 L1 HBM 实现 0 ms 极速续跑；② 工具等待 $> 1.5\text{ s}$ 或 HBM 触及 $75\%$ 水位：由 **LMCache/Mooncake** 经异步 Pinned DMA 静默刷入本机 L2 DRAM（3.8 GB / 22 GB/s ≈ 170 ms，远快于 70B 重算 24K 的 ~1.8 s！）立即释放 HBM 坑位；③ 当目标节点满载需跨机调度时，直接借 400G IB RDMA 从原节点 L2 DRAM 池拉取至目标机显存（3.8 GB / 40 GB/s ≈ 95 ms）零重算无缝接管！
+- **追问 C（路由 + 四组消融与防退化监控）**：
+  - **路由策略**：`program_id` 优先亲和原节点命中 L1/L2；一旦原节点排队水位超 `0.85`，通过 Mooncake 全局元数据路由至同 Pod 最闲节点并触发单边 RDMA 拉取该 Program 的 DRAM KV；
+  - **4 组上线消融与常驻告警**：① 关闭缓存基线；② 纯 Prefix Cache（无 TTL/无卸载）；③ Prefix + Continuum TTL + LMCache DRAM；④ 注入头部时间戳负面回归探针；线上紧盯 `prefix_cache_hit_rate (<75% 告警)`、`kv_recompute_ratio (>10% 告警)`、`dram_swap_vs_recomp_ms` 与端到端 `program_jct_p95`，彻底杜绝业务发版静默毁坏缓存！
 
 </details>

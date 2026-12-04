@@ -22,8 +22,8 @@ deliverable: 沉淀 6 道高频系统设计（高并发推理网关/Agent 沙箱
 - **生活类比（开奶茶店算账：冰箱容量 × 柜台速度 × 排队人数）**：
   - **显存容量（HBM）= 店里冰柜大小**：冰柜先放完固定原料（模型权重），剩下的格子能摆多少杯半成品（KV Cache）决定了**最多同时服务多少并发客人**；
   - **Roofline 临界批大小 = 做 1 杯和同时做 10 杯时间差不多**：从冷库搬一桶奶出来（读权重带宽耗时）最费工夫，一次顺手打 10 杯奶茶（Batch Decode）比打 1 杯几乎不慢，直到摇杯机（算力）也满载为止；
-  - **利特尔法则（Little's Law，$L=\lambda W$）**：如果每秒来 5 位客人（$\lambda=5\text{ QPS}$），每位客人平均等 4 秒取餐（$W=4\text{ s}$），店里同一时刻必然有 $5 \times 4 = 20$ 位客人正在等（$L=20$ 并发）——算清这个数，冰柜和收银台就不会拍脑袋估错数量级！
-- **极简可跑玩具（12 行纯 Python 30 秒口算 7B 模型单卡并发上限与 $/1M Tokens）**：
+  - **利特尔法则（Little's Law，$L=\lambda W$）**：如果每秒来 5 位客人（$\lambda=5\text{ QPS}$），每位客人平均等 4 秒取餐（$W=4\text{ s}$），店里长期平均有 $5 \times 4 = 20$ 位客人正在等（$L=20$ 平均并发，峰值另测）——算清这个数，冰柜和收银台就不会拍脑袋估错数量级！
+- **极简可跑玩具（12 行纯 Python 30 秒口算 7B 模型单卡并发上限与 USD/1M Tokens）**：
 
 ```python
 # Qwen2.5-7B (BF16) on 1x RTX 4090 (24 GB): 一眼看清显存能扛几条 8K 上下文并发
@@ -38,6 +38,15 @@ print(f"权重={weight_gb:.1f}GB | 单条8K KV={kv_gb_per_seq:.2f}GB | 最大并
 ```
 
 > 接下来进入 `§1` 与 `§2`，你将掌握完整的 1 页定量速算卡与 6 道大厂高频系统设计 5 步白板模板。
+
+### 0.4 初学者高频误区 vs 真实系统（Myth vs Reality）
+
+| 常见直觉误区（Myth） | 真实生产系统物理现实（Reality） | 工程后果与反制铁律 |
+| :--- | :--- | :--- |
+| **误区 1**：“算 KV Cache 直接用 `2 * L * d_model * 2B`，不用区分 MHA 和 GQA。” | 现代大模型（Llama-3-70B、Qwen2.5-7B）几乎全面采用 **GQA（分组查询注意力）**，$n_{\text{kv}}$ 只有 $n_h$ 的 $1/7\text{–}1/8$！按 MHA 算会直接把 KV 显存高估 **$8\times$**（把 320 KB/tok 错算成 2.56 MB/tok），整个集群预算偏离一个数量级。 | 算 KV 必须先查清架构：**MHA 用 $n_h$，GQA 用 $n_{\text{kv}}$，DeepSeek MLA 用压缩潜向量维度 $(d_c + d_r)$**，并在 Kata `--mode bugs` 里亲手体验 $8\times$ 误算灾难。 |
+| **误区 2**：“系统设计看集群能不能扛住，只要把峰值裸吞吐（Tokens/s）和 `nvidia-smi` GPU 利用率拉到 99% 就行。” | 过载排队时 `nvidia-smi` 照样显示 99%，而此时 P99 TTFT 已飙到 15 秒、100% 请求全部超时违约，真正有效 **Goodput = 0**！ | 所有容量规划与单位成本公式（USD/1M tok）必须严格基于 **Goodput（同时满足 TTFT & TPOT SLO 的有效吞吐）**，扩缩容信号用队列等待 Token 与 KV 水位斜率。 |
+| **误区 3**：“面试系统设计只要画出一张包含 K8s、Redis、Kafka、vLLM 的豪华架构图就能拿高分。” | 没有显存/带宽/卡数数字支撑的框图在 AI Infra 面试中会被立刻判定为“背模板”。资深面试官会在第 10 分钟直接追问单卡能放几条 16K 并发、PCIe 换入要几百毫秒、5× 突增如何早拒保 Goodput。 | 坚持 **“四数上板 + 一选一备一拐点 + 三压兜底”**：先算清物理硬边界再画框图，每个选型报出备选方案与定量切换拐点。 |
+| **误区 4**：“ZeRO-3 比 ZeRO-2 更省显存，所以任何多机训练无脑全开 ZeRO-3 / FSDP Full Shard 就最赚。” | ZeRO-3 前向多了一次全量权重 `AllGather`，通信量从 $2\Psi$ 涨到 $3\Psi$（多 50% 通信！）。若跨机互联只是普通以太网且 TP/PP + ZeRO-2 已经装得下模型，强开跨机 ZeRO-3 会让 GPU 沦为通信等活的摆设。 | 跨机互联偏弱时优先 **HSDP（机内 NVLink 做 Full Shard，跨机做 Replicate / ZeRO-1/2）**，永远用 $T_{\text{comm}} \le T_{\text{comp}}$ 校核并行拓扑。 |
 
 ## 1. 为什么必须解决它？（第一性原理与真实痛点）
 
@@ -108,6 +117,98 @@ flowchart LR
    - **架构核心**：Single-Controller 编排全局步进 + vLLM/SGLang Rollout 集群 + 暖池沙箱 Verifier + FSDP2/Megatron Actor 训练 + 权重同步通道。
    - **核心 Trade-off**：中小规模用 **Colocated + `3D-HybridEngine`**（严格 On-Policy、显存零冗余）；超长多轮大集群切 **Disaggregated Async Rollout**（配 Oversampling/Partial Rollout 治长尾 + 版本滞后上限门控稳收敛 + 严格屏蔽 Observation `loss_mask`）。
 
+### 2.3 手算演练（Worked Numerical Walkthrough）：100 QPS 70B-FP8 多轮 Agent 推理平台完整白板算账
+
+模拟一场真实的 30 分钟 Staff/Senior 系统设计面试：**“请为 Llama-3-70B（FP8 权重 + FP8 KV，$L=80, n_{\text{kv}}=8, d_h=128$）设计一个承载峰值 $\lambda = 100\text{ QPS}$ 的多轮 Agent 推理平台：平均输入 $S_p = 8{,}192$ tokens（共享前缀命中率 $h = 75\%$）、平均输出 $S_d = 512$ tokens、SLO 要求 `TTFT P95 < 500 ms` 且 `TPOT P95 < 30 ms`，硬件可选 H100-SXM-80GB（单卡 FP8 峰值 $1{,}979\text{ TFLOPS}$，HBM 带宽 $3.35\text{ TB/s}$，租价 \$3.5/h）。”**
+
+按 5 步白板法逐行算清全部关键数字：
+
+1. **Step 1 · 单实例显存与最大 KV 并发校核（选用 TP=2，共 160 GB HBM）**：
+   - 权重显存（FP8，$s_w = 1\text{ B}$）：$70.6\text{ GB}$，TP=2 每卡占 **$35.3\text{ GB}$**；
+   - 单卡预留 15% 激活与框架空间（有效 $68\text{ GB}$），每卡净余 KV 空间 $= 68 - 35.3 = 32.7\text{ GB}$，单实例（2 卡）总可用 KV $= \mathbf{65.4\text{ GB}}$；
+   - 单 Token FP8 KV 体积（GQA $n_{\text{kv}}=8, s_{\text{kv}}=1\text{ B}$）：
+
+     $$
+     b_{\text{kv}} = 2 \times 80 \times 8 \times 128 \times 1\text{ B} = \mathbf{160\text{ KB/tok}}
+     $$
+
+   - 单条全长序列（$8{,}192 + 512 = 8{,}704$ tokens）峰值 KV $= 8704 \times 160\text{ KB} \approx \mathbf{1.33\text{ GB/条}}$（注：若共享 75% 前缀在 RadixTree 中合并去重，实际每条独享增量仅 $\approx 0.37\text{ GB}$）；
+   - 按保守无去重算，单台 TP=2 实例显存可稳扛 $\lfloor 65.4 / 1.33 \rfloor = \mathbf{49\text{ 条并发}}$；计及前缀去重与 80% 安全水位，实测可稳扛 **~120 条并发**。
+
+2. **Step 2 · Little's Law 推算全集群活跃并发数**：
+   - 满足 SLO 时单请求平均端到端驻留时间 $W \approx 0.4\text{ s (TTFT)} + 512 \times 0.025\text{ s (Decode)} = \mathbf{13.2\text{ s}}$；
+   - 由利特尔法则 $L = \lambda W$，全集群长期平均活跃并发请求数为：
+
+     $$
+     L = 100\text{ req/s} \times 13.2\text{ s} = \mathbf{1{,}320\text{ 条并发活跃请求}}
+     $$
+
+3. **Step 3 · PD 分离双池精确卡数配比（$N_P : N_D$）**：
+   - **Prefill 池（P 池）**：因共享前缀命中率 $h = 75\%$，每条请求真实需要重算的新 Token 仅 $(1 - 0.75) \times 8192 = \mathbf{2{,}048\text{ tokens}}$；全网有效 Prefill 负荷 $= 100 \times 2048 = \mathbf{204{,}800\text{ tok/s}}$。
+     - 单条 2,048 Token Prefill 计算量 $\approx 2 \times 70.6\text{B} \times 2048 \approx 289\text{ TFLOPs}$；1 台 TP=2 实例在 50% MFU 下有效 FP8 算力 $= 2 \times 1979 \times 0.50 \approx 1{,}979\text{ TFLOPS}$，单实例可扛 $\approx 1979 / 289 \times 2048 \approx 14{,}020\text{ tok/s}$（单次 Prefill 仅 ~146 ms，远低于 500 ms TTFT SLO！）。
+     - 按 80% 安全水位：$N_P^{\text{inst}} = \lceil 204{,}800 / (0.80 \times 14{,}020) \rceil = \lceil 18.26 \rceil = \mathbf{19\text{ 台 TP=2（38 张 H100）}}$。
+   - **Decode 池（D 池）**：全网总输出吞吐需求 $= 100 \times 512 = \mathbf{51{,}200\text{ tok/s}}$，需同时承载 $L = 1{,}320$ 并发且守住 `TPOT < 30 ms`。
+     - 校验单台 TP=2 实例在并发 $B = 48$ 时的带宽下限：每步读权重 $70.6\text{ GB}$ + 读 48 条活跃 KV（计前缀去重约 $48 \times 0.45\text{ GB} + 1.0\text{ GB} \approx 22.6\text{ GB}$），总读量 $93.2\text{ GB}$ 除以双卡总 HBM 带宽 $6.70\text{ TB/s}$ 得理论 $\text{TPOT} \approx 13.9\text{ ms}$（计入 TP AllReduce 与内核开销实测 ~22 ms，完美达标 `< 30 ms` SLO！）。
+     - 单台 TP=2 D 实例有效输出 Goodput $= 48 / 0.022\text{ s} \approx \mathbf{2{,}182\text{ tok/s}}$。
+     - 按 80% 安全水位：$N_D^{\text{inst}} = \lceil 51{,}200 / (0.80 \times 2{,}182) \rceil = \lceil 29.33 \rceil = \mathbf{30\text{ 台 TP=2（60 张 H100）}}$（总活跃槽位 $30 \times 48 = 1{,}440 > L = 1{,}320$，并发也同步闭环！）。
+
+4. **Step 4 · 跨池 RDMA KV 传输带宽与单位经济核算**：
+   - **P → D KV 迁移带宽**：仅传新算出的 2,048 tokens（或命中前整条 8,192 tokens 的增量），单请求增量 KV $= 2048 \times 160\text{ KB} \approx \mathbf{320\text{ MB}}$，全网 100 QPS 聚合迁移带宽 $= 32\text{ GB/s}$；分摊到 19 台 P 实例每台仅 **$1.68\text{ GB/s}$**（单张 400G IB NIC 带宽 50 GB/s 的 3.4%！），单条传输耗时仅 **$6.4\text{ ms}$**；
+   - **总集群成本与每百万输出 Token 造价**：共 $38 + 60 = 98$ 张 H100（取整 13 台 8 卡机 = **104 卡**含 6 卡热备），小时成本 $= 104 \times \mathrm{USD}\,3.5 = \mathbf{\mathrm{USD}\,364/\text{h}}$；
+   - **每百万输出 Token 算力成本**：
+
+     $$
+     \text{Cost}_{\text{1M out}} = \frac{\mathrm{USD}\,364/\text{h}}{3600\text{ s} \times 51{,}200\text{ tok/s}} \times 10^6 \approx \mathbf{\mathrm{USD}\,1.97 / 1\text{M output tokens}}
+     $$
+
+   - **反杀结论**：这一页干净闭合的显存 + Little's Law + $N_P:N_D$ + RDMA 带宽 + 美元造价账本，能在白板前 10 分钟直接奠定压倒性的 Staff 级工程可信度！
+
+### 2.4 选型决策树与临界拐点矩阵（Decision Tree & Scaling Thresholds）
+
+```mermaid
+flowchart TD
+    S0["拿到开放式 AI/Agent Infra 系统设计题"] --> Q1{"先判定系统主导物理约束?"}
+    Q1 -->|"推理吞吐/延迟 (Serving)"| Q2{"集群规模 >= 16 卡 且输入输出比 S_p/S_d >= 4?"}
+    Q2 -->|"否"| CP["单池 Chunked Prefill + Prefix Caching + Bounded-Load 路由"]
+    Q2 -->|"是"| PD["PD 分离 + 分布式 DRAM/RDMA KV 池 (Mooncake) + Early Rejection"]
+    Q1 -->|"多租户执行安全 (Sandbox)"| Q3{"是否执行不可信模型生成代码?"}
+    Q3 -->|"否 (可信内部脚本)"| DOCK["Docker + Seccomp + cgroup + 只读根镜"]
+    Q3 -->|"是 (不可信多租户)"| FCRK["Firecracker MicroVM + 内存快照 Warm Pool + Egress 代理"]
+    Q1 -->|"大规模训练 / RL (Training)"| Q4{"是否多轮长尾工具 Rollout?"}
+    Q4 -->|"否 (预训练/SFT)"| P5D["机内 TP<=8 + 跨机 PP(m>=4p) + HSDP/ZeRO + Async Checkpoint"]
+    Q4 -->|"是 (Agentic RL)"| RL["中小集群 verl 共卡 / 大集群长尾 AReaL 异步 + TITO 零漂移"]
+```
+
+| 系统设计核心权衡点 | 方案 A（轻量/低门槛） | 方案 B（高扩展/强隔离） | 切换的定量临界拐点 |
+| :--- | :--- | :--- | :--- |
+| **Prefill vs Decode 调度** | 单池 Chunked Prefill | PD 分离（NIXL/RDMA 传 KV） | 副本 $\ge 16$ 卡、$S_p / S_d \ge 4$ 且 TTFT/TPOT 严格双达标 |
+| **KV 卸载 vs 直接重算** | HBM 驱逐后重新 Prefill | 卸载至 Host DRAM / RDMA 池 | $T_{\text{load}} = \frac{S \cdot b_{\text{kv}}}{B_{\text{link}}} < 0.5 \cdot T_{\text{prefill}}(S)$（70B 在 PCIe4 下约 $S \ge 2\text{K}$） |
+| **代码执行隔离层** | Docker + Seccomp/AppArmor | Firecracker MicroVM + Snapshot | 面对外部/不可信生成代码，必须杜绝共享宿主机内核 CVE 逃逸 |
+| **分布式显存优化** | HSDP / ZeRO-2（$2\Psi$ 通信） | 全跨机 ZeRO-3（$3\Psi$ 通信） | 仅在机内分片仍装不下且具备高速 400G IB 时跨机全分片 |
+
+### 2.5 生产事故与排障手册（Production War Stories & Debugging Playbook）
+
+#### 事故 1：按 MHA 误算 GQA 显存导致大促扩容少买 4 倍卡还是多花 4 倍冤枉钱？
+- **故障现象**：团队准备上线 Qwen2.5-72B（GQA $n_{\text{kv}}=8$），新同学套用旧博客里的 MHA 公式 $2 L d_{\text{model}} s$ 算出 16K 单条 KV 需 `20 GB`，向上汇报单机 8×H100 只能扛 12 条并发，险些多批 500 万预算；而另一组同学反之把 70B 误当成 DeepSeek MLA 轻量化 KV 估算，上线当天并发刚到 40 条整组集群瞬间触发大规模 KV Preemption 抖动与 OOM。
+- **第一性原理根因**：没有从 `config.json` 读取真实的 `num_hidden_layers`、`num_key_value_heads`、`head_dim` 与量化精度 `kv_cache_dtype`，凭记忆拍脑袋估算显存。
+- **排障定位与永久修复**：
+  1. 将本节 `infra_calc.py` 集成进上线前容量评审脚本，直接解析模型真实 `config.json` 输出单 Token KV、最大并发与 TPOT 下限；
+  2. 上线前必须在目标卡型上跑 15 分钟真实目标序列长度的显存水位摸底（实测可用 HBM 扣减 CUDA Context、NCCL Buffer 与 Activation 峰值后的精确剩余值）。
+
+#### 事故 2：用 `nvidia-smi` GPU 利用率做 K8s HPA 引发的“永不扩容与过载雪崩”
+- **故障现象**：推理服务配置了 `gpu_utilization > 75%` 触发自动扩容。早高峰突发 3× 流量时，P95 TTFT 从 300 ms 暴涨至 9 秒，但监控显示集群 GPU 利用率稳定在 68%–72%，HPA 纹丝不动，持续 12 分钟人工介入才止血。
+- **第一性原理根因**：① Decode 阶段受限 HBM 带宽且夹杂 Python 调度/Tokenizer 开销，即使队列已排爆、`kv_cache_usage = 98%`，`nvidia-smi` 粗粒度利用率仍可能徘徊在 70%；② 反之，一旦进入满载排队态，`nvidia-smi` 瞬间锁死 99% 又完全无法区分“刚刚满载”还是“排队 10 倍即将雪崩”。
+- **排障定位与永久修复**：
+  1. 彻底弃用 `nvidia-smi` 利用率作为推理扩缩容指标；
+  2. 切换为 **前置领先指标（Leading Indicators）**：① `num_waiting_prefill_tokens / cluster_prefill_capacity`（队列预测排队时长）；② `kv_cache_usage_perc`（超过 75% 即触发扩容）；③ 在入口网关挂载 **Mooncake 风格 Early Rejection**，预测排队超 SLO 立刻返回 `429` 保护在途 Goodput。
+
+#### 事故 3：白板算对静态显存，却栽在“非幂等工具重试 + 无边界 Egress”生产双雷
+- **故障现象**：某长程财务/运维 Agent 平台按高并发 SLA 算足了 GPU 卡数，但上线两周内连续爆发两次 P1 事故：① 第三方报销 API 偶发超时（实际已入账），Agent 重试循环连续扣款 3 次；② 某用户在提示词里注入 `curl http://169.254.169.254/latest/meta-data/`，代码沙箱直接把云厂商实例临时 IAM Token 打了出来。
+- **第一性原理根因**：设计评审只算了 AI 侧显存和吞吐，把 Agent Infra 的<strong>一致性边界（非幂等副作用）</strong>与<strong>安全边界（云内网元数据 SSRF）</strong>当成了“小细节”。
+- **排障定位与永久修复**：
+  1. 所有有外部写副作用的工具强制要求传入确定性 `idempotency_key = hash(workflow_id, step_id, args)` 并在下游幂等表落库校验，结合 WAL Checkpoint 实现崩溃重放零重复扣费；
+  2. 沙箱容器默认 `--network=none`；凡需外网访问的沙箱强制走唯一 **Egress Proxy**，在防火墙与代理层双封禁 `169.254.169.254`、`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16` 等 RFC1918/Link-Local 网段。
+
 ## 3. 工程实战与最小可运行代码
 
 下面是一份可直接运行的 **AI Infra 定量速算校验工具（`infra_calc.py`）**：面试复盘或写系统设计方案前，输入任意模型与硬件参数即可秒算推理显存、KV 并发上限、Decode 理论吞吐、训练 ZeRO 显存与 PP 气泡。
@@ -171,6 +272,26 @@ if __name__ == "__main__":
     estimate_serving(llama70b, h100, seq_len=16384, tp=4)
     estimate_training(llama70b, h100, num_gpus=64, dp=8, pp=8, micro_batches=32, tokens_per_step=2_097_152, step_sec=31.0)
 ```
+
+### 本节实验预期定量输出对照表
+
+| 运行脚本 / 计算场景 | 关键输出数值 | 物理意义与交叉校核 | 常见误算红旗信号 |
+| :--- | :--- | :--- | :--- |
+| `0` 节 7B@4090 速算 | 权重 `15.2 GB` \| 单条 8K KV `0.43 GB` \| 最大并发 `≈ 12` \| 成本 `≈ $0.556/1M tok` | 85% 可用显存 $20.4 - 15.2 = 5.2\text{ GB}$，决定单卡极限并发 | 若未扣 15% 框架/激活余量，实测并发 15 条立刻 OOM |
+| `infra_calc.py` — 70B@4×H100 (16K) | 单卡权重 `35.3 GB` \| `320 KB/tok` \| `5.00 GB/条` \| 并发 `≈ 26` \| TPOT 下限 `10.54 ms` | H100 BF16 Ridge Point `295 FLOPs/B`；单条 16K 占 5 GB 显存 | 若错按 MHA ($n_h=64$) 算，单条变成 `40 GB` 并发跌至 3 条（$8\times$ 误算！） |
+| `infra_calc.py` — 70B@64×H100 训练 | 静态 `1,130 GB` \| ZeRO-1 `45.9 GB/卡` \| ZeRO-3 `17.7 GB/卡` \| 气泡 `17.9%` \| MFU `45.3%` | $m=32=4p$ 气泡压至 `< 20%`；Ring-AllReduce `30.9 GB/卡` | 若 `MFU > 85%` 或 `< 15%`，核对 $6\Psi D$ 系数或步长单位 |
+| `2.3` 节 100 QPS 白板案 | $L = 1{,}320$ 并发 \| $N_P:N_D = 38:60$ 卡 \| 总配 104 卡 \| `$1.97/1M out` | 共享前缀 $h=75\%$ 让 P 池大减；P→D 仅占单 NIC 3.4% 带宽 | 忽略前缀命中率会把 P 池高估 $4\times$ |
+
+### 系统设计白板 8 项交付前核对清单（Checklist）
+
+1. **前 5 分钟四边界澄清**：动笔画图前已明确 QPS/并发、输入输出分布、TTFT/TPOT/冷启 SLO 与多租户安全一致性等级；
+2. **四数上板闭环**：白板第 10 分钟前写齐显存账（GB）、瓶颈带宽（GB/s）、端到端延迟拆解（ms）与集群卡数/美元成本；
+3. **GQA/MLA 精度核验**：明确区分权重字节 $s_w$ 与 KV 字节 $s_{\text{kv}}$（如 FP8 权重 + FP8 KV），绝不误用 MHA 代替 GQA；
+4. **Little's Law 双向校验**：并发上限不仅满足吞吐 $N \cdot \mu \ge \lambda$，还要满足总显存槽位 $\ge \lambda W$；
+5. **一选一备一拐点**：每个核心架构选择（Chunked vs PD、Docker vs Firecracker、ZeRO-2 vs ZeRO-3、Colocated vs Async RL）都给出备选方案与定量切换拐点；
+6. **Goodput 优先而非裸吞吐**：所有弹性扩缩容与过载保护围绕 Goodput SLO 设计，配置预测式 Early Rejection；
+7. **非幂等与隔离兜底**：Agent 架构明确标注 WAL Checkpoint、`(workflow_id, step_id)` 幂等键、Egress 防 SSRF 白名单与 cgroup 限额；
+8. **三压终场自检**：主动推演“5× 突发流量”“单机宕机/慢卡 Straggler”“恶意代码/工具死循环”三种故障的自动自愈路径。
 
 ## 4. 融通精讲：开源书 × 公开课 × 标杆源码 × 论文合流
 
@@ -276,17 +397,28 @@ $$
 | 面试高频真题库 | **llm-interview-notes** & **AgentGuide** | AI Infra × Agent Infra 白板系统设计高频考题、6 大深挖陷阱与定量反杀框架 | [`Imironman123/llm-interview-notes`](https://github.com/Imironman123/llm-interview-notes) · [`adongwanai/AgentGuide`](https://github.com/adongwanai/AgentGuide) |
 
 ## 5. 知识掌握清单
-- [ ] 能在 60 秒内脱口手算 MHA/GQA/MLA 单 Token KV 显存、单卡最大并发与 Decode 理论带宽极限
-- [ ] 能不查表写出混合精度训练 $16\Psi$ 构成、ZeRO-1/2/3 通信差异（$2\Psi$ vs $3\Psi$）、Ring-AllReduce 流量与 MFU 公式
-- [ ] 牢记 HBM / NVLink / PCIe Gen4-5 / IB 400G 四级互联的带宽数量级差异及工程意义
-- [ ] 能用 5 步白板法完整讲透高并发 LLM 推理平台（含 Chunked Prefill vs PD 分离与过载保护）
-- [ ] 能设计多租户安全 Coding 沙箱平台（容器/gVisor/Firecracker 选型、暖池快照、Egress 防护）
-- [ ] 能设计 Durable Agent 运行时与多轮分布式 KV Cache 池化架构（工具等待期分级策略与防热点）
-- [ ] 能为 70B/MoE 模型规划百卡训练 5D 并行策略，并给出千卡级 Agentic RL 训推解耦方案
+- [ ] `[L1]` 能在 60 秒内脱口手算 MHA/GQA/MLA 单 Token KV 显存、单卡最大并发与 Decode 理论带宽极限
+- [ ] `[L1]` 能不查表写出混合精度训练 $16\Psi$ 构成、ZeRO-1/2/3 通信差异（$2\Psi$ vs $3\Psi$）、Ring-AllReduce 流量与 MFU 公式
+- [ ] `[L1]` 牢记 HBM（~3.35 TB/s）/ NVLink（~450–900 GB/s）/ IB 400G（~50 GB/s）/ PCIe Gen4-5（~22–50 GB/s）四级互联的数量级差异及工程意义
+- [ ] `[L2]` 能用 Roofline 算术强度拐点 $I_{\text{ridge}} = F_{\text{peak}}/B_{\text{HBM}}$ 推导 Decode 临界批大小 $B^* \approx s_w I_{\text{ridge}}/2$ 并解释 FP8 双重提速机理
+- [ ] `[L2]` 能用 Little's Law（$L = \lambda W$）与 Goodput 公式完成 100 QPS 级集群的 $N_P:N_D$ 卡数配比与每百万 Token 美元造价核算
+- [ ] `[L2]` 能用 5 步白板法完整讲透高并发 LLM 推理平台（含 Chunked Prefill vs PD 分离、Early Rejection 与前置队列 HPA）
+- [ ] `[L2]` 能设计多租户安全 Coding 沙箱平台（容器/gVisor/Firecracker 选型、内存快照暖池、Egress 防云元数据 SSRF）
+- [ ] `[L2]` 能设计 Durable Agent 运行时（WAL + `Idempotency Key`）与多轮分布式 KV Cache 池化架构（分层卸载临界长度与防热点）
+- [ ] `[L3]` 能为 70B/MoE 模型规划百卡训练 5D 并行策略（TP 锁单机、PP $m \ge 4p$、HSDP vs ZeRO-3、Async Checkpointing）与千卡 Agentic RL 训推解耦方案
+- [ ] `[L3]` 能熟练应对 6 大高频面试追问陷阱（PD vs Chunked、高命中仍慢、`nvidia-smi` 伪利用率、Docker 逃逸、非幂等重试、`pass^k` 门禁）
 
 ## 6. 动手 Lab / 实战任务
 
 > **内置 Red→Green Kata 速跑（Tier 0 纯 CPU）**：先跑 `python scripts/run-labs.py --node infra-sys-design` 观察红灯（`TODO`），在 `labs/exercise.py` 实现 KV 显存并发、Roofline 临界批大小、Little's Law、ZeRO/TP 通信与集群成本估算器直到全绿，再用 `--mode bugs` 复现 MHA/GQA 8× 误算与 ZeRO-3 漏算故障（参考实现见 `labs/solution.py`）。
+
+### Kata 验收契约表（Contract Matrix）
+
+| 验证环节 | 入口命令 / 文件 | 核心不变量与通过门槛 | 故障注入对照（`--mode bugs`） |
+| :--- | :--- | :--- | :--- |
+| Tier 0 Red→Green Kata | `python scripts/run-labs.py --node infra-sys-design` | GQA 单 Token KV 精确匹配 `config.json` 维度；Roofline $B^*$、Little's Law $L=\lambda W$、ZeRO-2/3 通信（$2\Psi$ vs $3\Psi$）及 USD/1M tok 全绿 | MHA 误算 GQA 引发 $8\times$ 并发偏差；ZeRO-3 漏算前向 `AllGather` 少算 33% 通信 |
+| Lab 1 一页定量速算卡 | `./notes/back-of-envelope-cheatsheet.md` | 闭卷手算 3 组模型×显卡组合与 `infra_calc.py` 误差 **< 10%**，单题口算 **< 2 分钟** | 漏扣 15% 激活余量或混淆单向/双向带宽单位 |
+| Lab 2 六大白板限时演练 | `./notes/sys-design/*.md` | 6 套方案严格遵循 5 步法、全部含真实数值算账、Mermaid 架构图与 $\ge 2$ 组定量 Trade-off | 空口画框、无 SLO 澄清、无极端故障兜底 |
 
 ### Lab 1：亲手凝练 1 页《定量速算卡》并用脚本交叉核验
 - **执行步骤**：闭卷在 `./notes/back-of-envelope-cheatsheet.md` 写出不超过 1 页纸的速算卡片（推理显存/KV/TPOT、训练 $16\Psi$/ZeRO/PP/MFU、四级硬件带宽），然后用第 3 节 `infra_calc.py` 任选 3 组真实模型+显卡组合做口算 vs 程序校验。
@@ -296,9 +428,15 @@ $$
 - **执行步骤**：对 2.2 节的 6 道高频系统设计题，每题开启 30 分钟倒计时，独立在 `./notes/sys-design/` 写出完整白板案（严格按 5 步结构：需求与 SLO → 估算资源账 → Mermaid 架构图 → 2 个子系统深挖 → 3 个极端故障与 Trade-off 问答）。
 - **验收标准**：6 份文档全部具备真实数值计算过程（无空泛定性）与至少 2 组明确架构权衡对比。
 
+### 进阶挑战任务（Stretch Challenges）
+
+- **`[S1]` DeepSeek-V3/R1 671B MLA × MoE 全栈算账器**：扩展 `infra_calc.py` 支持 MLA（压缩潜向量 $d_c=512, d_r=64$）与 MoE（总参数 671B vs 激活参数 37B），对比同规模 Dense 模型在 32K 上下文下的 KV 显存压缩倍数与 Decode 算力/带宽拐点。
+- **`[S2]` Early Rejection 准入控制吞吐仿真**：用纯 Python 模拟 5× 泊松洪峰下的推理队列，对比“无准入全接（无限排队）”与“Mooncake 风格预测 TTFT > 500 ms 立即返回 429”两种策略的最终有效 Goodput（SLO 达标 QPS）。
+- **`[S3]` 10 分钟口述压力录音复盘**：随机抽取 2.2 节 6 题中的 1 题，不看笔记对着计时器在 10 分钟内一口气完成“需求澄清 → 四数上板 → 架构分层 → 2 处定量 Trade-off”，回听录音剔除所有模糊定性词汇（“很快”“很大”“比较省”）。
+
 ## 7. 过关自检题（含折叠参考要点）
 
-1. **现场口算：4 张 H100（80GB, 3.35 TB/s）以 TP=4、BF16 部署 Llama-3-70B（$L=80, n_{\text{kv}}=8, d_h=128$），平均上下文 16K，最多能同时扛多少条并发请求？单请求理论最高吐字速度上限是多少？**
+1. **`[L1]` 现场口算：4 张 H100（80GB, 3.35 TB/s）以 TP=4、BF16 部署 Llama-3-70B（$L=80, n_{\text{kv}}=8, d_h=128$），平均上下文 16K，最多能同时扛多少条并发请求？单请求理论最高吐字速度上限是多少？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -309,16 +447,7 @@ $$
 
 </details>
 
-2. **面试官追问：“你的高并发推理网关突然涌入 5 倍流量，怎么防止整组集群因为排队雪崩导致 100% 请求全部超时？”**
-
-<details><summary>参考思路与定量要点</summary>
-
-- **核心原则：宁可优雅拒绝超载流量，也要保住队列内请求的 Goodput（SLO 达标率）**。
-- **四层防线**：① **准入控制（Admission Control）**：网关结合后端队列 Prefill Tokens 与 KV 水位预测新请求 TTFT，一旦超过 SLO 直接快速返回 `429` 或切降级小模型；② **分层限流与优先级**：交互式线上 Agent 走高优通道，离线批量 Eval 走低优队列可被抢占；③ **Chunked Prefill 削峰**：避免突发长 Prompt 冻住所有正在生成的 Decode 请求；④ **弹性扩缩容预热**：基于队列积压斜率（而非滞后的 CPU/GPU 利用率）提前拉起镜像预热副本。
-
-</details>
-
-3. **在百卡训练 70B 模型时，为什么几乎所有团队都把 TP 严格限制在单机 8 卡以内，而宁愿把跨机留给 PP 或 DP/FSDP？**
+2. **`[L1]` 在百卡训练 70B 模型时，为什么几乎所有团队都把 TP 严格限制在单机 8 卡以内，而宁愿把跨机留给 PP 或 DP/FSDP？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -327,17 +456,7 @@ $$
 
 </details>
 
-4. **设计多租户 Coding Agent 沙箱时，如果业务同时要求“50ms 级秒开”与“防内核提权逃逸强隔离”，你如何在架构上兼得？**
-
-<details><summary>参考思路与定量要点</summary>
-
-- **单靠冷启动绝对做不到兼得，必须用“强隔离底座 + 快照预热池”**：
-  - 隔离层选 **Firecracker MicroVM**（或 Kata Containers），每个租户独享独立精简 Linux 内核，杜绝共享宿主机内核的容器逃逸风险；
-  - 延迟层靠 **Warm Pool + 内存快照恢复（Snapshot Restore）**：后台提前启动已挂载 Python/Node 运行时的 MicroVM 并冻结内存页，请求到达时基于 CoW（Copy-on-Write）按需加载内存页，可在 **30~60 ms** 内完成隔离交付，执行完毕直接销毁实例绝不跨租户复用。
-
-</details>
-
-5. **同样是降低单卡显存占用，ZeRO-2 升级到 ZeRO-3（FSDP Full Shard）通信量为什么从 $2\Psi$ 涨到 $3\Psi$？实际多机训练时什么场景下宁可用 ZeRO-2 也不用 ZeRO-3？**
+3. **`[L2]` 同样是降低单卡显存占用，ZeRO-2 升级到 ZeRO-3（FSDP Full Shard）通信量为什么从 $2\Psi$ 涨到 $3\Psi$？实际多机训练时什么场景下宁可用 ZeRO-2 / HSDP 也不用全跨机 ZeRO-3？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -345,5 +464,52 @@ $$
   - **ZeRO-2**（分片优化器 + 梯度，参数完整驻留）：反向传播做一次 **Reduce-Scatter（$\Psi$）** 聚合梯度，优化器更新完做一次 **AllGather（$\Psi$）** 广播新参数，总通信 **$2\Psi$**。
   - **ZeRO-3**（参数也按 DP 分片）：前向传播每层用完即释放，需要额外多一次 **AllGather（$\Psi$）** 拉取参数，反向再拉一次 **AllGather（$\Psi$）** 并做 **Reduce-Scatter（$\Psi$）** 规约梯度，总通信 **$3\Psi$**（若开启梯度累积且不释放，可摊薄部分通信）。
 - **选型边界**：当节点内/跨机互联带宽较弱（如无高速 IB 只有普通以太网）且模型参数加激活通过 TP/PP + ZeRO-2 已经放得下时，坚持用 **ZeRO-2 / HSDP（机内 Full Shard + 机间 Replicate）**，避免跨机频繁 AllGather 权重把计算拖进通信瓶颈。
+
+</details>
+
+4. **`[L2]` 面试官追问：“你的高并发推理网关突然涌入 5 倍流量，怎么防止整组集群因为排队雪崩导致 100% 请求全部超时？”**
+
+<details><summary>参考思路与定量要点</summary>
+
+- **核心原则：宁可优雅拒绝超载流量，也要保住队列内请求的 Goodput（SLO 达标率）**。
+- **四层防线**：① **预测式准入控制（Early Rejection）**：网关结合后端队列 Prefill Tokens 与 KV 水位预测新请求 TTFT，一旦超过 SLO 直接快速返回 `429` 或切降级小模型；② **分层限流与优先级**：交互式线上 Agent 走高优通道，离线批量 Eval 走低优队列可被抢占；③ **Chunked Prefill 削峰**：避免突发长 Prompt 冻住所有正在生成的 Decode 请求；④ **前置指标弹性扩缩容**：基于等待队列 Token 斜率与 KV 水位（而非滞后的 `nvidia-smi` GPU 利用率）提前拉起镜像预热副本。
+
+</details>
+
+5. **`[L2]` 设计多租户 Coding Agent 沙箱时，如果业务同时要求“50ms 级秒开”与“防内核提权逃逸强隔离”，你如何在架构上兼得？**
+
+<details><summary>参考思路与定量要点</summary>
+
+- **单靠冷启动绝对做不到兼得，必须用“强隔离底座 + 快照预热池”**：
+  - 隔离层选 **Firecracker MicroVM**（或 Kata Containers），每个租户独享独立精简 Linux 内核，杜绝共享宿主机内核的容器逃逸风险；
+  - 延迟层靠 **Warm Pool + 内存快照恢复（Snapshot Restore）**：后台提前启动已挂载 Python/Node 运行时的 MicroVM 并冻结内存页，请求到达时基于 CoW（Copy-on-Write）按需加载内存页，可在 **30~60 ms** 内完成隔离交付，执行完毕直接销毁实例绝不跨租户复用，并强制外网出站走防 SSRF 的 Egress 白名单代理。
+
+</details>
+
+6. **`[L3]` 用 Roofline 模型定量推导 H100（BF16 989 TFLOPS, FP8 1979 TFLOPS, HBM 3.35 TB/s）上线性层 Decode 的临界批大小 $B^*$。为什么在 $B = 16$ 低并发时把权重从 BF16 量化到 FP8 几乎立竿见影提速 2×，而在 $B = 512$ 极高并发时依然有接近 2× 收益？**
+
+<details><summary>参考思路与定量要点</summary>
+
+- **临界批大小推导**：算术强度拐点 $I_{\text{ridge}} = F_{\text{peak}} / B_{\text{HBM}}$，H100 BF16 为 $989/3.35 \approx \mathbf{295\text{ FLOPs/B}}$，FP8 为 $1979/3.35 \approx \mathbf{590\text{ FLOPs/B}}$；Decode 线性层读入 $W \cdot s_w$ 字节执行 $2BW$ FLOPs，算术强度 $I(B) \approx 2B/s_w$，令 $I(B) = I_{\text{ridge}}$ 得临界批大小 $B^* = \frac{s_w I_{\text{ridge}}}{2} \approx \mathbf{295}$（BF16 与 FP8 下恰巧均约 295，但 FP8 纵轴屋顶翻倍！）；
+- **低并发（$B=16 \ll 295$）**：严格处于 Memory-Bandwidth Bound，耗时由读取权重字节数决定，FP8 权重体积减半直接把单步时间压半（~2× 提速）；
+- **高并发（$B=512 > 295$）**：跨过拐点进入 Compute Bound，耗时由 Tensor Core 峰值算力决定，H100 FP8 峰值算力（1,979 TFLOPS）恰好是 BF16（989 TFLOPS）的 **2×**，因此高并发同样收获近 2× 吞吐跃升！
+
+</details>
+
+7. **`[L3 · Staff 系统架构追问]` 假设你要从零设计一个支撑 50,000 DAU 的企业级“长程自主研发 Coding Agent 云平台”（单任务 15–30 轮、含仓库级代码检索 + 安全执行 `pytest` + 人工审批挂起 + 峰值 60 QPS LLM 推理），预算有限。请分三轮完成：1) 总体分层架构与核心跨层契约；2) 关键容量/延迟硬账本；3) 三类致命故障（5× 流量、沙箱逃逸/死循环、中途 Worker 宕机）的闭环兜底。**
+
+<details><summary>参考思路与 Staff 三轮深度回答要点</summary>
+
+- **第 1 轮（控制面 / 推理面 / 执行面三分离架构）**：
+  - **Durable Harness 控制面**：基于 WAL 事件日志 + Append-Only `ContextCompiler`（工具字典强排序、动态元数据尾置、离散 Compaction），将长程等待（含人工审批数小时挂起）与无状态计算 Worker 彻底解耦，所有写操作（提 PR/改库/发通知）绑定确定性 `idempotency_key`；
+  - **Agent-Aware 推理面**：入口走 Bounded-Load Prefix-Aware 网关（`prefix_hash` 粘性路由 + $\rho < 0.85$ 防热点），后端部署 SGLang/vLLM（FP8 权重/KV + XGrammar 零重试结构化解码 + 两阶段 `</think>` 护质量），并挂载 LMCache Host DRAM 池承接 2–15 s 工具等待期的溢出 KV；
+  - **强隔离执行面**：Reasoning 与 Execution 物理分离，采用 **Firecracker MicroVM 内存快照暖池**（30–60 ms 交付）+ 只读基础仓库层 CoW 叠加 + 唯一 Egress 白名单代理。
+- **第 2 轮（定量容量与延迟账本）**：
+  - 按 70B-FP8（TP=2，单条 16K 共享 75% 前缀增量 KV ~0.65 GB）、60 QPS、平均驻留 10 s（Little's Law 活跃并发 $L = 600$），估算推理层约需 **60–68 张 H100**（或高性价比 H20/B200 异构配比），P95 TTFT 压在 `< 400 ms`，TPOT `< 25 ms`，每百万输出 Token 成本控制在 `$2` 左右；
+  - 沙箱侧峰值并发 500 个代码执行槽（每槽 1 vCPU + 2 GB RAM），约需 16–20 台 64 vCPU/128 GB 通用 CPU 宿主机（含 20% 预热冗余），相比把昂贵 GPU 闲置在工具等待上省下数倍 TCO。
+- **第 3 轮（三大生产故障闭环兜底）**：
+  - **5× 流量洪峰**：网关依据队列等待 Token 预测 TTFT 触发 **Early Rejection**（保护在途 95% Goodput），同时按优先级队列降级离线批量任务、对非核心检索自动路由轻量 8B/32B 模型；
+  - **沙箱恶意代码/死循环/SSRF**：MicroVM 独立内核隔绝提权、cgroup 锁死 `pids/cpu/mem/wall-time=30s`、超时销毁绝不复用回池、Egress 层硬封所有云元数据（`169.254.169.254`）与内网段；
+  - **Worker 崩溃或 API 超时**：另一台无状态 Worker 从最近 WAL Checkpoint 毫秒级接管续跑，已落库的幂等工具调用直接返回缓存结果，严防重复提 PR/重复扣费；所有线上异常 Trace 自动沉淀进离线 Eval Harness 持续守护 `pass^3` 不回退。
 
 </details>

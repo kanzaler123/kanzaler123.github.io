@@ -42,6 +42,16 @@ for label, comm in [("串行未重叠 NCCL", (10.0, 16.0)), ("异步完全重叠
   2. **SOL% 与 Warp Stall**：`ncu` 里双 SOL 都低代表 Latency-bound，`Long Scoreboard` 指向访存慢，`Math Pipe` 才是满载；
   3. **GPUDirect RDMA**：网卡绕过 CPU 和主机内存直接读写远端 GPU 显存，是跨机多卡不掉速的生命线。
 
+### 0.4 初学者常见误区（Myth vs Reality）
+
+| 常见误区（Myth） | 工程真相（Reality） |
+| :--- | :--- |
+| **误区 1**：`nvidia-smi` 显示 `GPU-Util = 99%`，说明我的 GPU 算力已经被完美吃满了。 | `GPU-Util` 仅仅衡量采样窗口内“至少有 1 个任意小 Kernel 在跑”的时间比例！哪怕一个只占 1 个 SM 的标量 Kernel 或死等同步的 `ncclKernel` 都能把 `GPU-Util` 刷成 100%，真实算力必须看 **MFU** 与 **DCGM `TENSOR_ACTIVE`**。 |
+| **误区 2**：为了查清训练为什么慢，直接把 `ncu python train.py` 跑起来看硬件计数器最权威。 | **灾难级操作！** `ncu` 会将每个 Kernel 反复重放几十次，直接让整个训练脚本变慢 **$100\times\text{–}1000\times$**，而且完全丢掉了 CPU 阻塞、隐式同步和 NCCL 空窗等系统级视角！铁律是**先 `nsys` 抓全景，锁定单核后再 `ncu --launch-count 1`**。 |
+| **误区 3**：跑 `nccl-tests` 的 `all_reduce_perf` 看到 `algbw = 230 GB/s`，说明 450 GB/s 的 H100 NVLink 掉速了一半！ | `algbw = S / t` 没算 Ring-AllReduce 的算法通信系数！对比物理链路线速必须看 **`busbw = algbw * 2(N-1)/N`**——230 × 1.75 = **`402.5 GB/s`**，实则已经吃满 **89.4% NVLink 硬件线速**！ |
+| **误区 4**：在 `DataLoader` 里加上 `pin_memory=True` 就自动实现了 H2D 拷贝与 GPU 计算重叠。 | 仅开 `pin_memory=True` 但没配 `.to("cuda", non_blocking=True)` 与**独立 CUDA Copy Stream**，拷贝依然阻塞在默认流上串行排队！三件套缺一不可，且需在 `nsys` 核对 Memory Stream 与 Compute Stream 上下并行。 |
+| **误区 5**：在训练循环里每步调用 `torch.cuda.empty_cache()` 能及时释放显存防 OOM 还能提速。 | `empty_cache()` 只释放 PyTorch Caching Allocator 里空闲预留块，绝不会腾出被张量占用的显存防 OOM；相反它强迫下步重新触发昂贵的同步 `cudaMalloc/cudaFree` 全局锁死，在 `nsys` 上砸出长达几十毫秒的黑屏毛刺！ |
+
 ## 1. 为什么必须解决它？（第一性原理与真实痛点）
 
 生产环境中最经典的幻觉就是盯着 `nvidia-smi` 看：**`GPU-Util = 99%`，可一算实际训练 MFU 只有可怜的 `12%`！**
@@ -117,6 +127,68 @@ flowchart TD
 - 54 天内共发生 **419 次意外中断**（平均**每 3 小时就挂 1 次集群！**），但靠自动化故障隔离与秒级恢复，仍实现了 **$> 90\%$ 的有效训练时间**！
 - **故障根因分布**：GPU 自身故障占 **30.1%**（常见致命硬件错误码如 `Xid 79` GPU 掉总线、`Xid 48/63/94` HBM3 不可纠正双比特 **ECC Error**），HBM3 显存单独占 **17.2%**，软件 Bug 占 **14.8%**，光模块/网卡/交换机网络故障占 **~7%**。
 - **木桶效应与 Straggler（慢节点）**：同步 `AllReduce` 要求全集群步伐一致——只要 16,384 张卡里有 **1 张卡因散热降频或网卡微丢包慢了 30%**，剩下 16,383 张卡就会陪它一起降速 30%！工业级应对三板斧：① 作业启动前必跑 **DCGM 诊断 + `nccl-tests` 环测**筛选病卡；② **异步内存快照落盘（Async Checkpointing）**，先秒级拷进主机内存再后台写分布式存储，把 10 分钟保存压到数秒；③ Slurm / K8s 自动摘除故障节点并用热备池自动续训。
+
+### 2.5 端到端手算案例（Worked Numerical Walkthrough）
+
+用三笔真实的量化诊断账本，把 `nccl-tests` 带宽验算、多卡 Trace 慢节点抓捕与 `ncu` 扇区放大彻底看穿：
+
+1. **手算一：`nccl-tests` 8×H100 SXM NVLink 验收（`AlgBW` vs `BusBW`）**
+   - 硬件标称单向 NVLink 4.0 带宽：$450\text{ GB/s}$；测试张量 $S = 1.074\text{ GB}$（$1\text{ GiB}$），实测 `all_reduce_perf` 耗时 $t = 4.67\text{ ms}$：
+
+     $$
+     \text{AlgBW} = \frac{1.074}{0.00467} = \mathbf{230.0\text{ GB/s}}, \qquad \text{BusBW} = 230.0 \times \frac{2 \times (8 - 1)}{8} = \mathbf{402.5\text{ GB/s}}
+     $$
+
+   - 链路效率 $= 402.5 / 450 = \mathbf{89.4\%}$（极度健康！）；若某故障机因容器配置漏挂 NVSwitch 退化到 PCIe Gen4，实测 `t = 87.5 ms` $\Rightarrow \text{BusBW} = \mathbf{21.5\text{ GB/s}}$（立抓 18.7× 拓扑降级！）。
+
+2. **手算二：64 卡集群多 Rank `nsys` 时间线抓取隐蔽 Straggler**
+   - 某训练步预期纯计算耗时 $T_{\text{comp}} = 80\text{ ms}$、理论可完全隐藏的梯度 `AllReduce` 耗时 $T_{\text{comm}} = 10\text{ ms}$；
+   - 实际拉出 64 张卡时间线发现：
+     - **Rank 0–62**：在 `t = 60 ms` 就发起 `ncclDevKernel_AllReduce`，一直空旋到 `t = 115 ms` 才结束（表观通信长达 **55 ms**！）；
+     - **Rank 63**：因散热降频频率掉至 1.1 GHz，直到 `t = 105 ms` 才算完并踏入 `ncclKernel`，随后全部 64 卡在 `t = 115 ms` 齐刷刷结束（实际纯传输仅 **10 ms**）！
+   - 结论：**通信本身一点都没慢！** 是 Rank 63 这 1 张慢卡拖长了 45 ms，使全群 64 卡单步从 80 ms 暴涨到 115 ms，整体 MFU 从 `50.0%` 惨跌至 $50\% \times \frac{80}{115} = \mathbf{34.8\%}$！
+
+3. **手算三：`ncu` Global Sectors/Request 非合并访存带宽浪费核算**
+   - 一个 `float32`（4 B）Kernel 读取 `16M` 元素（理论最小流量 `64 MB`），在 RTX 4090（1008 GB/s）上实测耗时 `0.58 ms`（表观有效数据吞吐仅 `110 GB/s`，仅标称的 11%），但 `ncu` 居然显示 `Memory SOL = 89%`！
+   - 翻开 `Memory Workload Analysis` 一看破案：`Global Load Sectors per Request = 32`（1 个 Warp 32 线程各读 4 B = 128 B = **理想 4 个 32B Sector**；实测 32 个 Sector 意味着硬件被迫拉回了 **$32 \times 32\text{ B} = 1024\text{ B}$** 缓存扇区，真实显存总吞吐高达 $110 \times 8 = \mathbf{880\text{ GB/s}}$，但 **87.5% 的拉回字节全被丢弃浪费**！）。把 `threadIdx.x` 改为连续维后，Sectors/Req 从 `32 → 4`，耗时立降 $7.5\times$ 至 `0.077 ms`！
+
+### 2.6 全栈性能剖析与集群排障决策树及权衡矩阵
+
+```mermaid
+flowchart TD
+    START["告警: MFU 低 / 尾延迟尖刺 / 集群挂死"] --> Q1{"作业是否完全卡死无进展 (Hang / Watchdog Timeout)?"}
+    Q1 -->|"是"| FR["打开 NCCL Flight Recorder (TORCH_NCCL_DUMP_ON_TIMEOUT=1)<br/>30 秒比对各 Rank Collective 序号锁死肇事卡"]
+    Q1 -->|"否 (在跑但慢)"| Q2["第 1 步: nsys 抓稳态 3-5 步全景 Trace (cudaProfilerApi)"]
+    Q2 --> Q3{"GPU Compute Stream 出现大片黑窗空隙?"}
+    Q3 -->|"是 (CPU/H2D 空隙)"| CPUFIX["查 CUDA API 轨道: 清除 .item()/empty_cache()<br/>开 pin_memory+独立拷贝流 / CUDA Graph 消除碎核"]
+    Q3 -->|"是 (大片暴露 NCCL 块)"| NETFIX["多 Rank 对齐查 Straggler; 跑 nccl-tests 验 BusBW<br/>查 nvidia-peermem / NVLink 降级 / 梯桶重叠"]
+    Q3 -->|"否 (GPU 算子无缝紧贴但耗时长)"| NCU["第 2 步: ncu --launch-count 1 剖析 Top 3 热点 Kernel<br/>读 SOL% + Roofline + Top Warp Stall + Sectors/Spill"]
+```
+
+| 诊断工具 | 开销 | 观测粒度 | 最擅长的抓捕目标 | 绝对不能干的事 |
+| :--- | :---: | :--- | :--- | :--- |
+| **`DCGM Exporter`** | $< 0.5\%$ | 秒级集群全天候 | `TENSOR_ACTIVE`、XID/ECC 坏卡、热降频 Straggler | 不能看单个算子微架构或 CPU 阻塞 |
+| **`PyTorch Profiler`** | $5\%\text{–}15\%$ | Python 栈 + CUDA | 快速关联 Python 代码行与 PyTorch 算子 | 缺乏底层系统 OS 线程、底层硬件计数器与多机精确时钟 |
+| **`nsys` (Nsight Systems)** | $< 5\%$ | 纳秒级系统全流 | CPU 同步、碎核空泡、H2D/NCCL 重叠与多 Rank 对齐 | 无法查看 SM 内部 Bank Conflict、Register Spill 与 Warp Stall |
+| **`ncu` (Nsight Compute)** | **$100\times\text{–}1000\times$** | 单 Kernel 微架构 | SOL%、Roofline、Warp Stall、Sectors、Spill | **严禁不加过滤直接包整个训练/推理脚本运行！** |
+| **`nccl-tests` / Flight Recorder** | 独立压测 / 零开销 | 集合通信总线 | 核验 `BusBW` 线速、定位拓扑降级与挂死肇事 Rank | 不能替代真实应用内的重叠度检查 |
+
+### 2.7 生产级排障实录（Production War Stories & Debugging Playbook）
+
+#### 事故一：训练脚本仅加了一行 `if grad_norm > 1.0: log(...)`，全群 MFU 无声暴跌 38%！
+- **现场症状**：工程师为了在控制台实时监控梯度爆炸，在每步反向后加了一行 `if total_norm > 1.0: logger.warn(f"spike {total_norm:.2f}")`，`nvidia-smi` 依然漂亮地报 `96%`，但 64 卡步时从 `1.10 s` 拖慢到了 `1.78 s`。
+- **排查根因**：`nsys` 拉出时间线触目惊心——每个 Step 末尾出现一根长达数百毫秒的 `cudaStreamSynchronize` 阻塞针！因为 `total_norm` 是 GPU Tensor，放进 Python `if` 条件分支逼迫主机 CPU 瞬间拉停整条异步 GPU 流水线等结果回传！
+- **根治方案**：彻底禁止在热循环内对 GPU Tensor 做任何隐式同步判断（`.item()`、`if t > 0:`、`print(t)`）；将每步标量异步拷贝进预先锁页的环形记录缓冲，每 50 步统一同步刷一次日志，步时瞬间回落至 `1.11 s`。
+
+#### 事故二：机房升级宿主机 Linux 内核后，64×H100 跨机训练吞吐突然腰斩，且零报错日志！
+- **现场症状**：例行安全补丁升级内核并重启节点后，训练作业照常能跑通没有任何崩溃，但跨机 DP/EP 通信时间从 `18 ms` 飙升到 `74 ms`，整群 MFU 从 51% 摔到 26%。
+- **排查根因**：跑一遍 L3 门禁 `nccl-tests` 立马现原形——跨机 400G IB 的 `BusBW` 从健康值 **`44.5 GB/s`** 跌成了 **`11.2 GB/s`**！紧接着 `lsmod | grep nvidia_peermem` 返回空！原来内核升级后忘了为新内核编译加载 `nvidia-peermem` DKMS 模块，导致 **GPUDirect RDMA 静默回退成了经由 Host RAM 两次中转的慢速路径**！
+- **根治方案**：① 重新安装并自动绑定 `nvidia-peermem` 内核模块（并校验 `NCCL_DEBUG=INFO` 打印 `NET/IB ... GDRDMA`）；② 将 L2/L3 `nccl-tests` 门禁固化进节点上线自动化健康检查脚本，凡 `BusBW < 38 GB/s` 禁止调度入训练池。
+
+#### 事故三：512 卡训练每 6 小时随机 Hang 死在 `NCCL Watchdog Timeout`，排查两周找不到原因
+- **现场症状**：作业跑得正欢突然全群 512 卡 `GPU-Util = 100%` 却不再打印新 Step，30 分钟后齐刷刷抛出 `Watchdog caught collective operation timeout`，512 份日志长得一模一样完全分不清谁先卡住。
+- **排查根因**：开启 **NCCL Flight Recorder**（`TORCH_NCCL_TRACE_BUFFER_SIZE=10000` + `TORCH_NCCL_DUMP_ON_TIMEOUT=1`）后下一次复现仅用 2 分钟就精准破案——导出的 JSON 显示 511 个 Rank 全部推进到了 `Collective Seq #48,219 (AllReduce)`，唯有 `Rank 317` 还停留在 `#48,218` 没进入！顺藤摸瓜查 `Rank 317` 的 OS 栈，发现该节点挂接的远程对象存储客户端偶发 TCP 半开死等，把它的 `DataLoader` 线程彻底卡死！
+- **根治方案**：① 全集群训练模板强制默认开启 PyTorch NCCL Flight Recorder；② 为所有远程存储客户端配置严格读取超时与本地 SSD 异步预取重试机制，彻底根绝单点卡死拖垮全群。
 
 ## 3. 工程实战与最小可运行代码
 
@@ -249,6 +321,25 @@ if __name__ == "__main__":
         print(f"{name:28s} | {t_bad:9.3f} | {t_good:9.3f} | {t_bad/t_good:6.2f}x")
 ```
 
+**预期定量输出对照表（`nsys_antipattern_clinic.py` 单卡 RTX 4090 / A100 典型实测区间）**：
+
+| 性能反模式场景 | `Bad` 耗时 (ms) | `Good` 耗时 (ms) | 实测加速比 | `nsys` 视觉指纹变化 |
+| :--- | :---: | :---: | :---: | :--- |
+| **1. 热循环隐式同步 (`.item()`)** | `~2.40 – 4.20` | `~1.10 – 1.80` | **`1.8x – 2.8x`** | 10 根 `cudaStreamSynchronize` 锯齿针缩减为 1 次 |
+| **2. 零碎小算子 vs CUDA Graph** | `~0.85 – 1.60` | `~0.10 – 0.22` | **`5.0x – 10.0x`** | 40 个稀疏发射小针刺合并为 1 个连续实心块 |
+| **3. Pageable H2D vs Pinned 异步** | `~3.80 – 6.50` | `~1.40 – 2.50` | **`2.2x – 3.2x`** | H2D 与 GEMM 从前后串行变为上下双流完全并行 |
+| **4. 动态 Alloc 抖动 vs 预分配** | `~1.80 – 5.50` | `~0.18 – 0.35` | **`6.0x – 15.0x`** | `cudaFree`/`cudaMalloc` 全局同步长毛刺彻底消失 |
+
+**集群剖析与高速互联验收前 8 项工程检查清单**：
+1. 严禁拿 `nvidia-smi GPU-Util` 汇报训练或推理效率，统一切换为 **$6ND$ MFU** 与 **DCGM `SM_ACTIVE` / `TENSOR_ACTIVE`**；
+2. 遵循“先 `nsys --capture-range=cudaProfilerApi` 抓稳态 3–5 步 → 再 `ncu --kernel-name ... --launch-count 1` 钻热点核”两级纪律，严禁全脚本裸跑 `ncu`；
+3. 排查代码热循环，彻底清零每步 `.item()`、`print(t)`、`if (t > 0):`、`x[bool_mask]` 与 `torch.cuda.empty_cache()`；
+4. 确认 DataLoader 开启 `pin_memory=True`、`non_blocking=True` 叠加独立 Copy Stream，并用 `nsys` 验证 H2D 与计算重叠；
+5. 新机器上架与内核升级后必跑 L2/L3 `nccl-tests` 门禁，用 **`BusBW`**（而非 `AlgBW`）核对机内 NVLink $\ge 85\%$、跨机 IB $\ge 80\%$ 线速且 `GDRDMA` 生效；
+6. 多机分布式任务默认开启 **NCCL Flight Recorder**（`TORCH_NCCL_TRACE_BUFFER_SIZE=10000` + `DUMP_ON_TIMEOUT=1`），确保任何 Hang 死 1 分钟定责；
+7. 读 `ncu` 报告时按固定四件套核查：`SOL%` → `Roofline` → `Top Warp Stall` → `Global Load Sectors/Req & Local Spill Bytes`；
+8. 接入 DCGM 监控 `XID` 错误、HBM `DBE ECC` 与单卡时钟频率，自动隔离散热降频 Straggler 与静默算错（SDC）病卡。
+
 ### 代码二：`nsys` 与 `ncu` 生产级命令行速查表
 
 ```bash
@@ -369,17 +460,27 @@ Meta 披露的 **16,384 张 H100 连续 54 天预训练** 确立了现代大规�
 
 
 ## 5. 知识掌握清单
-- [ ] 能用第一性原理戳穿“为何 `nvidia-smi` 显示 `GPU-Util = 100%` 但真实 MFU 仅 12%”的常见误区
-- [ ] 牢记先 `nsys` 看系统时间线、再 `ncu` 钻单个热点 Kernel 的排障铁律，熟练写出两者的精准采样命令
-- [ ] 能根据 `ncu` 的 SOL %、Roofline 落点与 Top Warp Stall（Long/Short Scoreboard, Barrier）准确给出算子优化方向
-- [ ] 能一眼识别 4 大 GPU 反模式（隐式同步、Launch-bound、非 Pinned H2D、`cudaMalloc` 抖动）的 `nsys` 视觉指纹并完成修复
-- [ ] 熟记 PCIe Gen4/5、NVLink 4/5 与 400G InfiniBand 的数量级带宽阶梯及各自适配的并行流量
-- [ ] 能画出 GPUDirect RDMA 相比传统 TCP/IP 省去的三次拷贝路径与 CPU 介入开销
-- [ ] 了解集群常见硬件故障（Xid 79 / HBM ECC Error / Straggler 慢节点）及 Async Checkpointing 容错闭环
-- [ ] 能用 `BusBW = AlgBW * 2*(N-1)/N` 校验 `nccl-tests` 实测是否跑满硬件标称带宽
+- [ ] `[L1]` 能用第一性原理戳穿“为何 `nvidia-smi` 显示 `GPU-Util = 100%` 但真实 MFU 仅 12%”的常见误区
+- [ ] `[L1]` 牢记先 `nsys` 看系统时间线、再 `ncu` 钻单个热点 Kernel 的排障铁律，熟练写出两者的精准采样命令
+- [ ] `[L1]` 熟记 PCIe Gen4/5、NVLink 4/5 与 400G InfiniBand 的数量级带宽阶梯及各自适配的并行流量
+- [ ] `[L2]` 能一眼识别 4 大 GPU 反模式（隐式同步、Launch-bound、非 Pinned H2D、`cudaMalloc` 抖动）的 `nsys` 视觉指纹并完成修复
+- [ ] `[L2]` 能根据 `ncu` 的 SOL %、Roofline 落点、Global Sectors/Req、Spill Bytes 与 Top Warp Stall 准确给出算子手术动作
+- [ ] `[L2]` 能画出 GPUDirect RDMA 相比传统 TCP/IP 省去的三次拷贝路径与 CPU 介入开销，并会查 `nvidia-peermem` 降级
+- [ ] `[L2]` 能用 `BusBW = AlgBW * 2*(N-1)/N` 校验 `nccl-tests` 实测是否跑满硬件标称带宽，避免误把 `AlgBW` 当线速
+- [ ] `[L3]` 能从多 Rank 对齐 Trace 中识别暴露 NCCL 气泡与 Straggler 慢节点指纹（“最晚进入、齐刷刷结束”）
+- [ ] `[L3]` 掌握 NCCL Flight Recorder 定位分布式挂死、DCGM 监控 `TENSOR_ACTIVE`/XID/ECC 以及 SDC 静默数据损坏防护闭环
+- [ ] `[L3]` 能完整落地新集群 L1→L4 四级上线验收 SOP，并读懂 DeepSeek 公开 Perfetto Trace 的双微批乒乓与 SM 隔离技术
 
 ## 6. 单卡适配动手 Lab
 > **TDD Kata 快速入口**：先在 `./labs/exercise.py` 实现区间并集/重叠计算与 4 大性能反模式自动诊断器，再运行 `python scripts/run-labs.py --node nsys-ncu-cluster`（`--mode bugs` 复现 99% 假利用率与串行 NCCL 气泡）。
+
+### Kata 输入/输出验证契约
+
+| 核心验收模块 | 输入契约 | 必须通过的关键不变量 |
+| :--- | :--- | :--- |
+| **时间线区间并集与重叠计算器** | 计算流区间列表 + 通信流区间列表 | 准确算出真实重叠时长、暴露通信气泡占比，精准区分串行 NCCL 与完全隐藏通信 |
+| **4 大反模式与 Straggler 诊断器** | 模拟 Trace 事件（Sync / Launch / H2D / Alloc / Multi-Rank 步时） | 准确自动标出主瓶颈类别、`BusBW` 换算值与拖垮全集群的 Straggler Rank ID |
+| **故障注入对照（`--mode bugs`）** | 假高利用率（99% GPU-Util / 12% MFU）与未重叠通信案例 | 戳穿表面指标幻觉并给出精确根因与修复建议 |
 
 ### Lab 1：单卡 4 大反模式埋雷与 `nsys` 手术台（`./labs/lab1_nsys_antipattern_clinic.py`）
 1. **实验步骤**：用 `nsys profile -t cuda,nvtx,osrt --capture-range=cudaProfilerApi` 抓取第 3 节 `nsys_antipattern_clinic.py` 的完整 Trace；用桌面端 **Nsight Systems GUI** 打开 `.nsys-rep` 文件，按 NVTX 区间放大对比 4 组 `BAD` 与 `GOOD`，逐一截图标注：① `cudaStreamSynchronize` 阻塞条；② 40 个碎片小 Kernel vs 单个 `cudaGraphLaunch`；③ Pageable H2D 与计算串行 vs 独立 Stream 重叠；④ `cudaMalloc/Free` 全局停顿毛刺，整理出完整优化前后耗时对照表。
@@ -391,9 +492,15 @@ Meta 披露的 **16,384 张 H100 连续 54 天预训练** 确立了现代大规�
 2. **预期量化验证**：从 V2 升级到 V5 后，你应在 `ncu` 里亲眼看到 `Memory Throughput %` 高企、Top Stall 为 `Stall Long Scoreboard` 的 Memory-bound 形态，成功转变为 `Compute Throughput %` 跃升至 **60%–80%+**、Roofline 落点显著向右上方移动的 Compute-bound 形态！
 3. **常见踩坑点**：① **报 `ERR_NVGPUCTRPERM` 性能计数器无权限**：在 NVIDIA Control Panel → Developer → Manage GPU Performance Counters 中勾选“Allow access to the GPU performance counters to all users”（Linux 下加内核参数 `NVreg_RestrictProfilingToAdminUsers=0` 或使用 `sudo` 运行 `ncu`）；② 不加 `--launch-count 1` 导致剖析耗时漫长，切记每次只精准打点 1 次 Kernel 发射！
 
+### 进阶挑战（Stretch Challenges）
+
+- **`[S1]` 编写自动解析 `nsys` SQLite 导出的诊断脚本**：运行 `nsys export --type=sqlite clinic_report.nsys-rep`，用 Python `sqlite3` 自动统计 `cudaStreamSynchronize` 总阻塞耗时、平均 Kernel 时长（抓 Launch-bound）与 H2D-Compute 重叠率，输出一份自动化体检打分报告。
+- **`[S2]` 解剖 `deepseek-ai/profile-data` 真实 H800 生产 Trace**：下载 DeepSeek 公开的训练/推理 Perfetto JSON 拖入 `ui.perfetto.dev`，截图标出 `DualPipe` 中 `DeepEP` 通信与 `DeepGEMM/FlashMLA` 并轨重叠以及推理双微批乒乓的精确微秒边界。
+- **`[S3]` 实现 `nccl-tests` BusBW 自动验收门禁脚本**：写一个支持解析 `all_reduce_perf` / `alltoall_perf` 输出的自动化脚本，按芯片与互联配置（NVLink4 / 400G IB / PCIe4）自动校验大包 `BusBW` 线速占比并输出红绿放行结论。
+
 ## 7. 过关自检题（含折叠参考要点）
 
-1. **为什么 `nvidia-smi` 显示 `GPU-Util = 99%`，模型实际训练 MFU 却只有 12%？真正该用什么指标和工具看真实的硬件算力利用率？**
+1. **`[L1]` 为什么 `nvidia-smi` 显示 `GPU-Util = 99%`，模型实际训练 MFU 却只有 12%？真正该用什么指标和工具看真实的硬件算力利用率？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -402,7 +509,7 @@ Meta 披露的 **16,384 张 H100 连续 54 天预训练** 确立了现代大规�
 
 </details>
 
-2. **排查一个慢任务时，为什么铁律是“先 `nsys` 看全局时间线，再 `ncu` 钻单个热点 Kernel”？直接上 `ncu` 会遇到哪两大致命问题？**
+2. **`[L1]` 排查一个慢任务时，为什么铁律是“先 `nsys` 看全局时间线，再 `ncu` 钻单个热点 Kernel”？直接上 `ncu` 会遇到哪两大致命问题？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -411,7 +518,7 @@ Meta 披露的 **16,384 张 H100 连续 54 天预训练** 确立了现代大规�
 
 </details>
 
-3. **GPUDirect RDMA 相比传统 TCP/IP 跨机传输张量，省掉了哪几次昂贵的数据拷贝和 CPU 介入？**
+3. **`[L2]` GPUDirect RDMA 相比传统 TCP/IP 跨机传输张量，省掉了哪几次昂贵的数据拷贝和 CPU 介入？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -420,7 +527,7 @@ Meta 披露的 **16,384 张 H100 连续 54 天预训练** 确立了现代大规�
 
 </details>
 
-4. **在 `nsys` 时间线上，如果你看到 `cudaStreamSynchronize` 频繁出现且 GPU 算子轨道之间满是大片黑色间隙，第一反应应该去 PyTorch 代码里搜哪几类典型写法？**
+4. **`[L2]` 在 `nsys` 时间线上，如果你看到 `cudaStreamSynchronize` 频繁出现且 GPU 算子轨道之间满是大片黑色间隙，第一反应应该去 PyTorch 代码里搜哪几类典型写法？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -428,5 +535,49 @@ Meta 披露的 **16,384 张 H100 连续 54 天预训练** 确立了现代大规�
   1. **热循环标量回传**：`loss.item()`、`.cpu()`、`.numpy()`、`print(gpu_tensor)`、在每步往 TensorBoard/WandB 写标量；
   2. **数据依赖的 Python 分支/索引**：`if (grad_norm > max_norm):`、基于 GPU 布尔掩码的动态索引 `x[mask]`（输出 Shape 未知，CPU 必须等 GPU 算完 `nonzero()` 计数才知道分配多大显存！）；
   3. **同步拷贝与显存干预**：缺少 `non_blocking=True` 的 `.to('cuda')`（尤其是未锁页张量）以及热循环中误调用的 `torch.cuda.empty_cache()` 或手动 `torch.cuda.synchronize()`。
+
+</details>
+
+5. **`[L2]` 在 64 卡多 Rank 并排 `nsys` 时间线里，怎么一眼区分“整个集群网络链路拥塞”与“仅有 1 张病卡掉速成为 Straggler”？`nccl-tests` 中为什么必须看 `BusBW` 而非 `AlgBW`？**
+
+<details><summary>参考思路与定量要点</summary>
+
+- **网络全局拥塞 vs 单卡 Straggler 指纹**：
+  - **单卡 Straggler**：63 张健康卡都很早进入 `ncclKernel` 并在里面空旋等待很久，而有且仅有那 1 张病卡进入 `ncclKernel` 的时间最晚，且**它一进去，全部 64 张卡几乎在下一微秒齐刷刷结束通信**！通信通道本身极快，慢的是病卡的计算/喂数；
+  - **全局网络拥塞/降级**：64 张卡几乎同时齐刷刷进入 `ncclKernel`，但所有卡都在真正缓慢传数据并耗时极长，结束时间同步延后；
+- **`BusBW` vs `AlgBW`**：`AlgBW = S / t` 未计入最优 Ring 算法每卡真实物理收发的系数 $\frac{2(N-1)}{N}$（AllReduce）；只有 `BusBW = AlgBW * 2(N-1)/N` 消除了卡数 $N$ 的依赖，直接对应硬件单向物理线速（如 H100 NVLink 450 GB/s 健康值应达 370–410 GB/s）。
+
+</details>
+
+6. **`[L3]` 用 `ncu` 剖析一个自定义算子时，你分别看到了以下三种微架构信号组合，请各给出精准根因和对应代码改法：**
+   - **组合 A**：`Compute SOL = 22%`, `Memory SOL = 28%`, `Occupancy = 12.5%`, `Local Memory Spill Bytes = 256 B`；
+   - **组合 B**：`Compute SOL = 18%`, `Memory SOL = 86%`, `Top Stall = Long Scoreboard`, `Global Load Sectors/Req = 24`；
+   - **组合 C**：`Compute SOL = 42%`, `Memory SOL = 51%`, `Top Stall = Short Scoreboard`, `Shared Load Bank Conflicts = 1.8M`。
+
+<details><summary>参考思路与定量要点</summary>
+
+- **组合 A（Latency-bound + 严重 Register Spilling）**：双 SOL 均 < 30% 说明既没吃满算力也没吃满带宽，罪魁是寄存器溢出到慢速 Local Memory 且把 Occupancy 死压在 12.5%。**改法**：缩小 2D 微块 `TM × TN` 或减少线程私有数组，用 `ptxas -v` 将 `spill bytes` 清零并释放活跃 Warp；
+- **组合 B（严重非合并访存导致的伪带宽饱和）**：`float` 理想是 `4 sectors/req`，实测 `24` 说明 83% 的 HBM 缓存行流量全是无用字节浪费！**改法**：调整线程索引映射让 `threadIdx.x` 对齐最内层连续内存维，叠加 `float4` 128-bit 向量加载与双缓冲；
+- **组合 C（Shared Memory 32-Bank 冲突堵塞）**：`Short Scoreboard` 指向 SMEM 延迟排队，百万级 Bank Conflicts 拖垮指令发射。**改法**：对 SMEM Tile 加 `+1/+4` Padding 或改用零空间浪费的 CuTe XOR Swizzle 布局。
+
+</details>
+
+7. **`[Staff]` 战时排障三连追问：昨晚机房维护升级驱动/内核后，今早一个运行在 128 张 H100（16 机 × 8 卡，400G IB，3D 并行）上的 70B 预训练任务恢复拉起，但 MFU 从维护前的 49.5% 暴跌到了 18.2%，没有任何报错退出，且所有卡 `nvidia-smi` 都显示 `98%`。你作为值班 AI Infra Lead 接手后只有 20 分钟定位根因并恢复，请按三步追问给出完整作战手册：**
+   - **追问 A（前 5 分钟零侵入宏观分诊）**：先查哪 3 项集群级指标/命令，把问题范围瞬间缩小到“单机坏卡/Straggler”、“机内 NVLink 降级”还是“跨机 RDMA/网络异常”？
+   - **追问 B（中间 10 分钟抓铁证）**：如果初步怀疑跨机通信退化，怎么用 `nccl-tests` + `NCCL_DEBUG=INFO` + 1 份 3 步 `nsys` Trace 拿到无可辩驳的硬件/驱动铁证？（精确写出要盯的日志关键字和数值门槛）
+   - **追问 C（后 5 分钟止血与防复发门禁）**：假定最终确认是其中 2 台机器升级内核后丢了 `nvidia-peermem` 且有 1 张卡触发 PCIe 降级（Gen5 → Gen3）兼热降频，如何分钟级恢复训练，并把什么硬门禁写进机房维护 SOP 防止下次再犯？
+
+<details><summary>Staff 级三连参考作战要点</summary>
+
+- **追问 A（前 5 分钟 3 项宏观分诊）**：
+  1. 看 **DCGM Grafana 面板**：对比 128 张卡的 `TENSOR_ACTIVE`、`GPU_CLOCK`、`TEMP` 与 `XID/ECC` 热力图——瞬间排除全群算力下降还是个别卡温度/时钟异常掉速（Straggler）；
+  2. 看 **训练日志步时拆解与多节点硬件自检**：批量 `pdsh` 在 16 台机跑 `nvidia-smi topo -m`、`nvidia-smi --query-gpu=pcie.link.gen.current,clocks.sm --format=csv` 与 `lsmod | grep nvidia_peermem`；
+  3. 抽查 2 台跨机节点的 IB 端口计数器（`ethtool -S` / `perfquery` 看有无 `port_xmit_discards` / PFC 暂停帧风暴 / 链路降速）。
+- **追问 B（中间 10 分钟铁证锁定）**：
+  - 跑 **L2 机内 8 卡 + L3 跨机配对 `all_reduce_perf`**：健康基线为机内 NVLink `BusBW >= 370 GB/s`、跨机 400G IB `BusBW >= 40 GB/s`；若跨机跌至 `10–15 GB/s` 且开启 `NCCL_DEBUG=INFO` 后日志打印 `NET/IB ... Using Host Memory` 而**未见 `GDRDMA`**（或见 `PXB/SYS` 替代 `NVL`），铁证锁定 GPUDirect RDMA 失效；
+  - 对故障前后的正常节点 + 可疑节点同抓 3 步 `nsys --capture-range=cudaProfilerApi`：上下对齐多 Rank 时间线，一眼看到计算轨道与裸露 NCCL 轨道是否被单台慢节点或全群慢 RDMA 拉长。
+- **追问 C（分钟级止血 + 运维防复发门禁）**：
+  - **分钟级止血**：立刻对 2 台缺失 `nvidia-peermem` 和 1 台降频病机执行 K8s/Slurm `Cordon & Drain` 隔离，用热备池 3 台健康节点无缝顶替并从最新异步检查点续训，10 分钟内先把 128 卡 MFU 救回 49%+；线下再重装 DKMS 模块并报修散热故障卡；
+  - **制度化防复发门禁**：将 **L1–L4 自动化健康检查（`DCGM Diag` + `nvidia-peermem`/PCIe Gen5 断言 + 机内/跨机 `nccl-tests BusBW` 红线）** 强制绑定为机房维护后节点重新 `Uncordon` 进生产池的自动化 Pre-flight Admission Gate，未达标节点永远无法进入训练作业池！
 
 </details>

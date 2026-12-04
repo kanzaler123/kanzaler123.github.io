@@ -19,7 +19,7 @@ deliverable: 单卡实测有无 KV Cache 的逐 Token 延迟与显存曲线，�
 ## 0. 5 分钟零基础直觉（生活类比 + 极简可跑玩具）
 
 - **一句话人话本质**：大模型回答问题分两半——先一口气读完你的整篇提问并记好笔记（Prefill），再边翻笔记边一个字一个字往外蹦（Decode），而这本越写越厚的笔记就是 KV Cache。
-- **生活类比**：假设你要续写一本已经写了 10,000 字的小说。如果**不记人物关系笔记（无 KV Cache）**，每写下第 10,001 个字都要把前 10,000 字从头重读一遍，写 1,000 个新字就要重读上千万字；如果把读过的每一页都做成<strong>摘要卡片（KV Cache）</strong>摆在桌上，写新字时只需翻一眼卡片就能落笔——速度从“平方级慢”变成“线性快”，但代价是桌子（显存）很快会被成千上万张卡片堆满！
+- **生活类比**：每个历史词元都有保存 K/V 的卡片。生成下一词时直接读取已有卡片，仍须将新查询与历史键比较。长度为 S 时这一步要算 S 个注意力分数，从 1 累加到 N 步要算 N(N+1)/2 个。
 - **16 行零依赖可跑玩具**（直观对比无缓存 $O(S^2)$ 重算 vs KV Cache 增量步数与显存账本）：
 
 ```python
@@ -27,7 +27,7 @@ deliverable: 单卡实测有无 KV Cache 的逐 Token 延迟与显存曲线，�
 gen_tokens = 500
 no_cache_work = sum(t * t for t in range(1, gen_tokens + 1))  # 每步全重算注意力
 kv_cache_work = sum(t for t in range(1, gen_tokens + 1))      # 每步只算新字对历史
-print(f"生成 {gen_tokens} 字注意力计算量: 无缓存={no_cache_work:,} vs KV Cache={kv_cache_work:,} (省 {no_cache_work/kv_cache_work:.0f}x!)")
+print(f"生成 {gen_tokens} 步注意力分数位置计数: 无缓存={no_cache_work:,} vs KV Cache={kv_cache_work:,} (位置数比 {no_cache_work/kv_cache_work:.0f}，耗时需实测)")
 
 # 2. 显存账本：Llama-3-8B (32层, 8个KV头, 128维, BF16占2字节) 在 32K 上下文下的单请求笔记体积
 L, n_kv, d_head, S, b = 32, 8, 128, 32768, 2
@@ -40,9 +40,17 @@ print(f"Llama-3-8B @ 32K 单请求 KV Cache = {kv_gib:.2f} GiB (8 个并发用�
   2. **Decode（逐字解码）**：每次只吐 1 个新字却要重读整套权重和全部历史笔记，决定吐字流畅度 **TPOT**，卡的是带宽；
   3. **KV Cache**：以显存空间换取免重算时间，也是决定单卡并发上限的头号显存大户。
 
+### 0.4 初学者最易踩中的 3 个认知误区（Myth vs Reality）
+
+| 常见误区（Myth） | 生产真相（Reality） | 忽视它的直接后果 |
+| :--- | :--- | :--- |
+| **误区 1**：“算 KV Cache 显存时直接拿模型的 `num_attention_heads` 乘 `head_dim` 就行，或者把权重体积当成推理总显存。” | 现代模型几乎全部采用 **GQA**（如 Llama-3-8B $n_q=32$ 但 $n_{\text{kv}}=8$，Qwen2.5-7B $n_{\text{kv}}=4$）或 **MLA**（缓存单一 576 维潜向量，**没有 K/V 2 倍系数**）！误用 $n_q$ 会把容量算偏 4×–7×；而忽略长上下文 KV 则会在 32K 并发时瞬间 OOM！ | 部署规划严重失真：要么误以为单卡跑不动多买了 4 倍昂贵 GPU，要么低估长上下文 KV 在高并发下把线上服务打崩 OOM。 |
+| **误区 2**：“只要 GPU 显存还剩一半没装满 KV Cache，我就可以一直加并发 Batch，速度不会掉。” | **单卡并发受「容量墙」与「TPOT 带宽墙」双刀夹击！** 在长上下文（如 32K）下，哪怕 80 GB 显存还空着 30 GB，单步 Decode 读权重 + 读全批 KV 的总字节数早已把 HBM 带宽吃穿，TPOT 跌破 50 ms 人类阅读红线！ | 显存利用率刚到 60%，用户吐字就已经卡成 8 tok/s 的 PPT，Goodput 断崖式暴跌。 |
+| **误区 3**：“上个 2-bit KV 量化或 H2O Token 驱逐，在 WikiText-2 上测困惑度（PPL）只涨了 0.08，可以直接无脑上 Agent 生产。” | **PPL 对“丢失文档中某一个精确数字、代码变量名或 JSON 订单号”极其迟钝！** 有损 Token 驱逐（H2O/SnapKV）在长程多轮工具调用或大海捞针（NIAH/RULER）场景下会静默扔掉关键历史参数，导致 Agent 编造错误参数调用工具！ | 线上工具调用参数幻觉率暴涨，出现“看着很流畅但关键 ID/金额全错”的高危生产事故。 |
+
 ## 1. 为什么必须解决它？（第一性原理与真实痛点）
 
-在没有 KV Cache 时，每生成第 $t$ 个新 Token，Transformer 都要把前缀全部 $t$ 个 Token 重新过一遍全部网络层，生成 $N$ 个 Token 的总计算量呈 $O(N^2)$ 爆炸。引入 **KV Cache** 后，历史 Token 的 Key/Value 投影向量被缓存在 HBM 中，每步只需对最新的 1 个 Token 做投影并与缓存做注意力计算，单步计算量降至常数级线性层 + $O(S)$ 注意力。
+在没有 KV Cache 时，每生成第 $t$ 个新 Token，Transformer 都要把前缀全部 $t$ 个 Token 重新过一遍全部网络层，固定初始前缀，生成 $N$ 个词元时，线性投影累计处理 $O(N^2)$ 个位置，全注意力累计计算 $O(N^3)$ 个分数。引入 **KV Cache** 后，历史 Token 的 Key/Value 投影向量被缓存在 HBM 中，每步只需对最新的 1 个 Token 做投影并与缓存做注意力计算，单步计算量降至常数级线性层 + $O(S)$ 注意力。
 
 但这个以空间换时间的交易立刻催生了两大硬件级痛点：
 1. **容量墙（KV Cache 吞噬显存）**：以 MHA 架构的 7B–8B 模型为例，在 32K 上下文下，单条请求的 KV Cache 就高达 **16 GiB**——比模型权重本身还大！显存很快被几条并发请求吃光，导致并发上不去。
@@ -124,6 +132,84 @@ $$
 - $M_{\text{runtime}}$：CUDA Context（~0.5–0.8 GiB）+ PyTorch 缓存碎片与 CUDA Graph 缓冲区（~0.8–1.5 GiB）；
 - $M_{\text{activations}}$：Prefill 时单层最大中间激活峰值（随 `max_num_batched_tokens` 增长，约 0.5–2 GiB）；
 - 剩余全部显存 $M_{\text{KV\_pool}} = \text{util} \cdot M_{\text{GPU}} - M_{\text{weights}} - M_{\text{activations}} - M_{\text{runtime}}$ 决定最大并发数 $B_{\max} = \lfloor M_{\text{KV\_pool}} / M_{\text{KV}}(1, S) \rfloor$。
+
+---
+
+### 2.5 全过程数值推演（Worked Numerical Walkthrough：单卡 H100 容量墙 vs TPOT 带宽墙双约束手算）
+
+在 **1×H100 SXM5（80 GiB, `util=0.90` → 72 GiB 可用，经验有效 HBM3 带宽 $\beta = 2.85\text{ TB/s}$）** 上部署 **Llama-3-8B（BF16 权重 $15.0\text{ GiB}$，$c_{\text{kv}} = 128\text{ KiB/tok}$，激活+运行时预留 $3.0\text{ GiB}$ → KV 池可用 $54.0\text{ GiB}$）**，要求业务 **TPOT SLO $\le 25\text{ ms}$**（即单用户 $\ge 40\text{ tok/s}$）。
+
+我们分别核算 **短上下文（$S = 2,048$）** 与 **超长上下文（$S = 32,768$）** 的双约束并发上限：
+
+1. **单请求 KV 体积**：
+   - $S = 2\text{K}$：$2048 \times 128\text{ KiB} = \mathbf{0.25\text{ GiB}}$；
+   - $S = 32\text{K}$：$32768 \times 128\text{ KiB} = \mathbf{4.00\text{ GiB}}$；
+2. **在 `TPOT <= 25 ms` 内，HBM3 每步最多允许读取的总字节预算**：
+
+   $$
+   M_{\text{read\_max}} = 2850\text{ GB/s} \times 0.025\text{ s} = \mathbf{71.25\text{ GB}} \approx \mathbf{66.36\text{ GiB}}
+   $$
+
+   扣除每步必读的权重 `15.0 GiB`，留给整批 KV 读取的**带宽上限预算**为 `66.36 - 15.0 = 51.36 GiB`！
+3. **双刀夹击对照表（一眼看清瓶颈翻转）**：
+
+| 上下文配置与精度 | 单请求 KV 体积 | 显存容量上限 $B_{\text{cap}}$ (`54 GiB` 池) | TPOT=25ms 带宽上限 $B_{\text{bw}}$ (`51.36 GiB` 预算) | 最终安全并发 $B_{\max}$ | 真正先撞上的墙 |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **BF16 权重 + BF16 KV @ $S=2\text{K}$** | `0.25 GiB` | `216` | `205` | **`205`** | 两者几乎同步撞墙（且接近 $B_{\text{crit}}=295$） |
+| **BF16 权重 + BF16 KV @ $S=32\text{K}$** | `4.00 GiB` | `13` | `12` | **`12`** | **KV 读流量 `48 GiB` 反超权重 `15 GiB` 3.2×！** |
+| **FP8 权重 (`7.5G`) + FP8 KV @ $S=32\text{K}$** | **`2.00 GiB`** | `30` (`61.5G` 池) | **`29`** (`58.8G` 预算) | **`29`（并发翻 2.4×！）** | 权重和 KV 双减半，吞吐同步翻倍 |
+| **若收紧至 `TPOT <= 12 ms`（BF16 @ $S=32\text{K}$）** | `4.00 GiB` | `13`（显存够！） | **`4`** (`31.8 - 15 = 16.8 GiB`) | **`4`！** | **显存只用了 30%，带宽墙已提前锁死并发！** |
+
+> **关键公式验证**：权重/KV 读取翻转临界点 $(B \cdot S)_{\text{flip}} = \frac{15.0\text{ GiB}}{128\text{ KiB}} = \mathbf{122,880\text{ tokens}}$——在 `32K` 上下文下，只要超过 **4 条并发请求**，GPU 每步花在搬运 KV Cache 上的时间就已经超过搬运整个 8B 模型权重！
+
+---
+
+### 2.6 KV Cache 优化路线决策树与工程边界
+
+```mermaid
+flowchart TD
+    Start["推理遭遇 KV 显存不足或长上下文 Decode TPOT 超标"] --> Q1{"是否拥有模型预训练/架构选型权限？"}
+    Q1 -->|"是（自研或选开源基座）"| Arch["源头降维：优先选 GQA (4x-8x) 或 DeepSeek MLA (最高 ~58x 压缩 + 矩阵吸收)"]
+    Q1 -->|"否（已锁定现成权重）"| Q2{"业务能否容忍 0.5%-2% 长文召回精度风险？"}
+    Q2 -->|"绝对不能（Coding / 金融 / 精确工具调用 Agent）"| Lossless["坚持 100% 数学无损三板斧"]
+    Lossless --> L1["1. PagedAttention + Prefix Caching / RadixAttention（零碎片 + 多轮零重算）"]
+    Lossless --> L2["2. FP8 E4M3 KV Cache（Hopper/Ada 近乎无损，容量与带宽直接翻倍！）"]
+    Lossless --> L3["3. LMCache / Mooncake Host DRAM 分层卸载 + PD 分离"]
+    Q2 -->|"允许极轻度有损（长文总结 / 闲聊 / 极端超长上下文）"| Lossy["有损压缩前必跑 RULER / NIAH 多针检索门禁"]
+    Lossy --> Y1["按查询页级稀疏加载 (Quest / NSA) 或 Per-Channel K / Per-Token V 4-bit 量化"]
+```
+
+---
+
+### 2.7 真实生产事故现场与排障诊断手册（War Stories & Debugging Playbook）
+
+#### 事故 1：显存评估漏算 `memory_reserved` 与激活峰值 + 混淆 `n_q` 与 `n_kv`，上线 30 分钟触发高频 OOM 崩溃
+
+- **① 事故现象与真实日志**：
+  某团队将 Qwen2.5-7B 部署在 24 GiB 卡上，误按“权重 14.2 GiB + 16 条 8K KV 共 7 GiB = 21.2 GiB < 24 GiB”上线。第一波 8K 并发一打进来，服务立刻在 Prefill 瞬间崩溃：
+  ```text
+  torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 1.24 GiB.
+  GPU 0 has a total capacity of 23.65 GiB of which 412.00 MiB is free.
+  Process has 22.84 GiB memory in use (19.12 GiB allocated, 2.98 GiB reserved but unallocated + 0.74 GiB CUDA context).
+  ```
+- **② 底层根因链**：
+  1. 静态账本里漏掉了三块硬刚需开销：① CUDA Context + cuBLAS Workspace（`~0.8 GiB`）；② 8K Prefill 时单层 FFN 中间激活与 `logits [8192, 152064]` FP32 峰值（`~1.8 GiB`）；③ PyTorch Caching Allocator 的预留碎片（`~2–3 GiB`）；
+  2. 24 GiB 卡的真实安全上限是 `0.85–0.90 × 24 = 20.4–21.6 GiB`，扣除权重 `14.2 GiB` 和运行时/激活 `2.6 GiB`，真正留给 KV Pool 的只有 **`3.6–4.8 GiB`**！
+- **③ 一线诊断脚本**：在服务预热期打印 `allocated`、`reserved` 与 `nvidia-smi` 三联指标差值，并用 `max_num_batched_tokens` 限制单步 Prefill 激活峰值（Chunked Prefill），同时用 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` 压低碎片。
+
+#### 事故 2：启用激进 Token 驱逐（H2O 保留 20% KV）后 PPL 几乎无变化，但 Coding Agent 工具参数幻觉率暴涨 6×
+
+- **① 事故现象与真实日志**：
+  某团队为了在 24 GiB 卡塞进 32K 长上下文，上线了激进的 20% H2O Token 驱逐，在 WikiText-2 上测得困惑度仅从 `6.12` 涨到 `6.21` 便放行上线。一周后客诉激增——Agent 在第 6 轮频繁传错第 1 轮用户给定的订单号与文件路径。
+- **② 底层根因链**：第 1 轮中的精确数字/UUID 在第 2–5 轮无关推理中暂时分到的注意力分数较低，被 H2O 按历史累积分数永久驱逐出 KV Cache；第 6 轮模型真正需要引用该 ID 时 KV 早已灰飞烟灭，只能靠概率编造！
+- **③ 生产修复与防回归 CI 门禁**：对工具调用/代码/精确检索型 Agent，**禁用不可逆 Token 驱逐**，改用无损 **FP8 KV Cache + Prefix Caching + Host DRAM 卸载**；任何 KV 压缩改动上线前必须过 **RULER / Multi-Needle NIAH** 与 **多轮精确参数保真回归集**，绝不单凭 PPL 放行！
+
+#### 事故 3：DeepSeek MLA 推理内核误在 Prefill 阶段启用矩阵吸收，导致长 Prompt TTFT 慢 3.5×
+
+- **① 事故现象与真实日志**：
+  团队自研 MLA 推理引擎时，为了“代码简洁统一”，把 Decode 用的矩阵吸收公式 $\tilde{q}_t = (W^{UK})^\top q_t$ 直接复用到 8K Prefill 路径上，结果实测 Prefill TTFT 比标准展开慢了 **3.5 倍**！
+- **② 底层根因链**：Prefill 是 **Compute-bound**！正常展开后每个头内积维是 $d_h = 128$，而吸收到潜空间后内积维暴涨为 $d_c = 512$（整整 `4×`），导致 $O(S^2 d)$ 的注意力矩阵乘 FLOPs 暴增 4 倍！
+- **③ 生产修复**：严格落实 `vllm/model_executor/models/deepseek_v2.py` 的双路径纪律——**Prefill 展开走 `d_h=128` 省 FLOPs，Decode 吸收走 `d_c=512` 省 HBM 读带宽**！
 
 ## 3. 工程实战与最小可运行代码
 
@@ -222,6 +308,25 @@ if __name__ == "__main__":
     main()
 ```
 
+#### 预期定量对账基线表（Expected Quantitative Verification Output）
+
+| 实验项 | `use_cache=False` (无 KV Cache) | `use_cache=True` (开启 KV Cache) | 物理机理验证 |
+| :--- | :---: | :---: | :--- |
+| **Step 1 (TTFT)** | 约 `18–35 ms` | 约 `18–35 ms` | 首步均为 Prefill，两者基本一致 |
+| **Step 50 / Step 256 单步耗时** | 随长度线性/二次爬升（`45 ms -> 210+ ms`） | 近乎平坦水平线（`~12–18 ms`，Python Eager 略高） | 消除 $O(S^2)$ 历史重算，每步退化为常数级权重读 + $O(S)$ KV 读 |
+| **总耗时（256 步）** | 慢 **4×–12×** | 快 **4×–12×** | 上下文越长 KV Cache 加速比越夸张 |
+| **净显存增量 vs 公式 $M_{\text{KV}}$** | 仅存激活无持久化 KV | `memory_allocated` 净增量与公式误差 `< 5%` | `reserved` 和 `nvidia-smi` 会叠加 Allocator 池与 CUDA Context |
+
+#### KV Cache 显存与带宽工程 8 项核对清单
+- [ ] 核算显存时是否使用 `num_key_value_heads`（GQA）或单一 `d_c + d_R`（MLA，无 `2×` 系数），而非误用 `num_attention_heads`？
+- [ ] 容量规划是否同时核算了 **VRAM 容量上限 $B_{\text{cap}}$** 与 **TPOT 带宽上限 $B_{\text{bw}}$** 并取较小者？
+- [ ] 显存总账是否扣除了 `CUDA Context`、`Activation Peak`、`CUDA Graph` 与 `Allocator` 碎片余量（留足 10%–15%）？
+- [ ] 对账实测是否严格使用 `@torch.inference_mode()` + `memory_allocated()` 净增量而非裸看 `nvidia-smi`？
+- [ ] 在 Hopper/Ada 显卡上是否评估并开启了近乎无损的 `--kv-cache-dtype fp8`（容量与 KV 带宽直接翻倍）？
+- [ ] 若部署 MLA 模型，是否确认 Prefill 走展开路径（保算力）而 Decode 走矩阵吸收路径（省 HBM 带宽）？
+- [ ] 启用任何有损 KV 压缩（2/4-bit 或 Token 驱逐）前，是否通过了 RULER / Multi-Needle NIAH 精确召回门禁？
+- [ ] 计算 $(B \cdot S)_{\text{flip}} = M_W / c_{\text{kv}}$，明确线上业务何时从“权重带宽主导”跨入“KV 带宽主导”？
+
 ## 4. 融通精讲：开源书 × 公开课 × 标杆源码 × 论文合流
 
 ### 4.1 多源知识融通（统一视角与关键洞察）
@@ -299,12 +404,16 @@ if __name__ == "__main__":
 | 标杆源码 | `GeeeekExplorer/nano-vllm` & `vllm-project/vllm` | `attention.py` 两阶段分发与 `deepseek_v2.py` MLA Prefill 展开 / Decode 矩阵吸收 | [nano-vllm](https://github.com/GeeeekExplorer/nano-vllm) · [vllm](https://github.com/vllm-project/vllm) |
 
 ## 5. 知识掌握清单
-- [ ] 准确区分 **TTFT**、**TPOT / ITL**、**Throughput** 与 **Goodput** 四个推理核心指标及其业务 SLO 含义
-- [ ] 能从 Roofline 解释 Prefill（Compute-bound）与 Decode（Memory-bandwidth-bound）截然相反的瓶颈
-- [ ] 能默写 KV Cache 精确字节公式 $M_{\text{KV}} = 2 L n_{\text{kv}} d_{\text{head}} S B b$ 并手算 Llama-3-8B / Qwen2.5-7B 在 32K 下的显存
-- [ ] 清楚 MHA → MQA → GQA → MLA 的演进脉络，理解 MLA 如何通过低秩潜向量 + 矩阵吸收大幅压低 KV 体积
-- [ ] 能写出单卡显存四项总账本，并据此反推给定模型和上下文长度下的最大安全并发数
-- [ ] 掌握 Decode 单步延迟下界公式，理解提升 Decode 吞吐唯二的第一性路径（提有效 Batch / 减 HBM 读取字节）
+- [ ] **[L1]** 准确区分 **TTFT**、**TPOT / ITL**、**Throughput** 与 **Goodput** 四个推理核心指标及其业务 SLO 含义
+- [ ] **[L1]** 能从 Roofline 解释 Prefill（Compute-bound）与 Decode（Memory-bandwidth-bound）截然相反的瓶颈
+- [ ] **[L1]** 能默写 KV Cache 精确字节公式 $M_{\text{KV}} = 2 L n_{\text{kv}} d_{\text{head}} S B b$ 并手算 Llama-3-8B / Qwen2.5-7B 在 32K 下的显存
+- [ ] **[L2]** 清楚 MHA → MQA → GQA → MLA 的演进脉络，掌握 MLA 潜向量公式 $L(d_c + d_R) S B b$ 及为何只在 Decode 做矩阵吸收
+- [ ] **[L2]** 能推导出权重/KV 读取翻转临界点 $(B \cdot S)_{\text{flip}} = \frac{P b_w}{c_{\text{kv}}}$，并用容量墙 + TPOT 带宽墙双约束反推最大安全并发
+- [ ] **[L2]** 理解单卡显存四项总账本，并能清晰区分 `memory_allocated`、`memory_reserved` 与 `nvidia-smi` 的差值来源
+- [ ] **[L2]** 掌握 Decode 单步延迟下界公式，理解提升 Decode 吞吐唯二的第一性路径（提有效 Batch / 减 HBM 读取字节）
+- [ ] **[L3]** 掌握 KV Cache 四象限优化谱系（架构降维 / 有损稀疏 / 精度量化 Per-Channel K & Per-Token V / 系统虚拟化卸载）
+- [ ] **[L3]** 理解为何不能单靠 WikiText-2 PPL 验收有损 KV 压缩，必须引入 RULER / NIAH 多针精确检索门禁
+- [ ] **[L3]** 理解 Prefill 与 Decode 同机混跑为何引发 Generation Stall，及 Chunked Prefill 与 PD 分离的解耦思路
 
 ## 6. 单卡动手 Lab
 > **TDD Kata 快速入口**：先在 `./labs/exercise.py` 实现精确 KV 字节账本与增量缓存解码，再运行 `python scripts/run-labs.py --node kv-cache-phases`（`--mode bugs` 复现头数混淆与脏缓存越界）。
@@ -312,7 +421,7 @@ if __name__ == "__main__":
 ### Lab 1：验证有/无 KV Cache 的时间与显存曲线
 1. 在 `./labs/kv_cache_bench.py` 运行第 3.2 节脚本（可选 Qwen2.5-1.5B 或 3B），将 `steps` 拉长到 512，把 `step_ms` 画出折线图。
 2. **预期观测结果**：
-   - `use_cache=False`：单步耗时随步数呈**线性上升**（累计总耗时呈 $O(N^2)$ 抛物线），512 步总耗时高出 5×–15×；
+   - `use_cache=False`：每步重算前缀。分别测单步与累计耗时，记录随前缀长度的变化；
    - `use_cache=True`：除第 1 步（TTFT）稍高外，后续每步耗时几乎是一条平坦水平线（仅因读取渐长的 KV Cache 略有微弱上升）。
 3. **常见坑点**：HuggingFace 原生循环在开启 `use_cache=True` 时，由于纯 Python Eager 调度开销，小模型（0.5B/1.5B）实测速度往往远低于理论带宽极限（这是 CPU Launch-bound，后续 `vllm-sglang-lab` 用 CUDA Graph 解决）。
 
@@ -322,6 +431,11 @@ if __name__ == "__main__":
    - **Allocator 预留量**（`torch.cuda.memory_reserved()`）：受 PyTorch Block 粒度和碎片影响，必然高于公式值；
    - **进程总显存**（`nvidia-smi`）：叠加 CUDA Context（约 300–600 MiB）、cuBLAS Workspace 与临时激活。
 2. 对比理论预测 $M_{\text{KV}}$ 与净增量实测值，并量化解释 `allocated` / `reserved` / `nvidia-smi` 三者差值来源（而非脱离硬件与口径追求统一百分比门槛）。
+
+### Stretch Challenges（KV 系统进阶挑战）
+1. **Challenge 1 · MLA 矩阵吸收数值等价与耗时对照**：在纯 PyTorch 中实现 1 层迷你 MLA（$d_c=64, d_R=16, n_h=8, d_h=32$），编写标准展开前向 vs 矩阵吸收解码前向，验证两者数值误差 `< 1e-5`，并分别在 `S_q=2048`（Prefill）与 `S_q=1, S_kv=4096`（Decode）下测速证明为何双路径缺一不可！
+2. **Challenge 2 · Key Per-Channel vs Value Per-Token 量化误差验证**：从真实 1.5B/3B 模型抓出第 15 层的真实 `K` 与 `V` 激活张量，统计通道离群值峰度，定量对比对称 Per-Tensor vs Per-Channel K / Per-Token V 4-bit 量化对注意力分数的相对误差。
+3. **Challenge 3 · 双约束容量规划器**：扩展 `llm_memory_calculator.py`，自动画出 `S = 1K..128K` 下的 $B_{\text{cap}}(S)$ 与 $B_{\text{bw}}(S, \text{TPOT\_SLO})$ 双曲线交点，一键输出单卡最大 Goodput 并发与最优量化档位。
 
 ## 7. 过关自检题（含折叠参考要点）
 
@@ -370,5 +484,54 @@ GQA 强行让多个 Query 头共享同一组低容量 Key/Value 投影，损失�
 业界两大核心解法：
 1. **单机/同实例内：Chunked Prefill（分块预填充）**（Sarathi-Serve / vLLM V1 / SGLang）— 将长 Prompt 切成固定 Token 预算块（如 512 tokens），每步与正在 Decode 的 Token 拼成一个混合 Batch，既稳住了 TPOT，又让 Decode 搭便车白嫖 Prefill 的大 GEMM 算力；
 2. **多机集群级：PD 分离（Prefill-Decode Disaggregation）**（DistServe / Splitwise / Mooncake）— 独立部署 Prefill 节点（低 TP、追求高算力）和 Decode 节点（高并发、追求高带宽与大 KV 池），算完 Prefill 后通过 RDMA/NVLink 异步传输 KV Cache 给 Decode 节点，实现 TTFT 与 TPOT 的完全解耦。
+
+</details>
+
+5. **【L2 · 量化细节】KIVI 与 KVQuant 论文揭示了 Key Cache 和 Value Cache 在数值分布上有一个根本不对称性：为什么 Key 应该做 `Per-Channel` 量化，而 Value 应该做 `Per-Token` 量化？**
+
+<details><summary>参考思路与关键要点</summary>
+
+- **Key（沿特征通道分布极端离群）**：实验观察到 Key 张量中存在少量**跨所有 Token 位置持续幅值巨大的固定离群通道（Persistent Channel Outliers）**，如果按 Token 量化，这些离群通道会把整个 Token 的 scale 撑大数十倍导致其余通道精度归零；因此对 Key 沿序列维分组做 **Per-Channel** 量化能精准隔离离群通道。
+- **Value（沿通道平稳、沿 Token 存在特定尖峰）**：Value 张量没有固定的通道离群模式，但不同 Token（如 Attention Sink 或关键实体词）幅值差异大，且新生成的 Value 可以随 Token 到达即时独立量化无需缓存等凑齐通道组，因此 **Per-Token** 量化精度最高且流式友好！
+
+</details>
+
+6. **【L2/L3 · 带宽翻转计算】已知 Llama-3-70B（$L=80, n_{\text{kv}}=8, d_h=128$）采用 FP8 权重（`70 GB`）与 FP8 KV Cache（$b=1$），请计算：(a) 每 Token KV Cache 大小；(b) 在多少总上下文 Token 数 $(B \cdot S)_{\text{flip}}$ 时，单步 Decode 读取 KV 的流量会反超读取整套 70B 权重？**
+
+<details><summary>参考思路与精确手算</summary>
+
+- **(a) 单 Token FP8 KV 字节**：
+
+  $$
+  c_{\text{kv}} = 2 \times 80 \times 8 \times 128 \times 1\;\text{B} = 163,840\;\text{B} = \mathbf{160\;\text{KiB/token}}
+  $$
+
+- **(b) 权重/KV 读取翻转临界点**：
+
+  $$
+  (B \cdot S)_{\text{flip}} = \frac{70 \times 10^9\;\text{B}}{163,840\;\text{B}} \approx \mathbf{427,246\;\text{tokens}}
+  $$
+
+  这意味着在 `32K` 上下文下，只要整机并发达到 `14` 条请求，读取 KV Cache 的 HBM 带宽就已经超过读取整个 70B 模型权重；而在 `4K` 短上下文下，要超过 `106` 条并发请求才会翻转！
+
+</details>
+
+7. **【L3 · Staff 级 3 轮连环架构追问】假设你要为一家拥有 200 万日活的长文档分析与多轮 Coding Agent 平台选型并设计推理 KV 底座（平均上下文 24K、并发波动 5×、硬 SLO：`TTFT <= 1.2s`, `TPOT <= 35ms`），面试官连续追问：**
+   - **Turn 1**：备选模型 A 是 70B GQA（$n_{\text{kv}}=8$），备选模型 B 是 671B/37B-active MoE + MLA（$d_c+d_R=576$）。只从每 Token KV 字节、显存容量和单步 Decode 读取字节三项算账，解释为什么长上下文高并发场景下 B 的单 Token 服务成本甚至可能比 A 更低？
+   - **Turn 2**：上线后你发现 Agent 每轮调沙箱跑单元测试要等 8 秒，这 8 秒里 24K 的 KV Cache 白白占着 HBM 导致并发减半；如果直接踢掉重算，8 秒后下一轮 TTFT 又飙破 2.5 秒违约——你怎么用分级 KV 存储算清“保留在 HBM vs 异步卸载到 Host DRAM vs 重算”的临界驻留时间？
+   - **Turn 3**：如果业务提出明年要支持 128K 超长上下文，在单机 8×H100 节点上哪怕开了 FP8 KV 依然会先撞上 `TPOT <= 35ms` 的带宽墙，你会按什么顺序组合哪些系统与算法手段守住 SLO？
+
+<details><summary>参考思路与 Staff 级三轮连环应答框架</summary>
+
+- **Turn 1（MoE + MLA 的长上下文单位经济性反超）**：
+  - 按 FP8（$b=1$）算账：70B GQA 每 Token KV 为 `160 KiB`，每步读取激活权重 `70 GB`；671B/37B MLA 每 Token KV 仅 $61 \times 576 \times 1 = \mathbf{34.3\;\text{KiB}}$（比 70B GQA 还小 **4.66×**！），且每步激活权重仅 `37 GB`（几乎减半！）；
+  - 虽然 671B 总权重需要更多卡（如 8 卡 FP8）来装静态参数，但摊到长上下文（24K）高并发单卡上，其 **KV 容量大 4.7× 且每步读权重与读 KV 带宽双双暴降**，在大规模并发稳态下每百万 Token 硬件折旧成本显著反超稠密 70B！
+- **Turn 2（工具等待期分级卸载临界时间推导）**：
+  - 24K 上下文 FP8 KV（以 70B 为例）体积约 $24576 \times 160\text{ KiB} \approx 3.75\text{ GiB}$；经 PCIe Gen5（双向 ~45 GB/s）异步卸载到 Host DRAM 与回载单程仅需 `~83 ms`，而重算 24K Prefill 在单卡上需 `~1.8–2.5 s`（慢 **20×+**）！
+  - 因此只要工具停顿时间 $T_{\text{tool}} > 2 \times T_{\text{pcie\_transfer}}$（约 `0.2 s`）且 HBM 水位高于阈值（如 `75%`），通过 **LMCache / Mooncake / Continuum** 在调用工具瞬间立刻将 KV 异步卸载到廉价的 1 TB Host DRAM，腾出 HBM 给活跃解码请求，工具返回前 100 ms 预取回显存——既不丢 HBM 并发，又把热轮 TTFT 死压在 `< 200 ms`！
+- **Turn 3（128K 超长上下文守住 `TPOT <= 35 ms` 组合拳）**：
+  - ① **精度与硬件底层**：全链路 **FP8 权重 + FP8 KV Cache** + **FlashDecoding / FlashInfer Split-KV** 吃满 HBM3 带宽；
+  - ② **跨卡切分 KV 读取带宽**：利用 **TP=8 + Context Parallelism / Distributed Decode** 把 128K 的单条 KV 均匀切到 8 张卡并行读（有效 KV 带宽暴涨 8×，从 2.85 TB/s 推到 ~22 TB/s！）；
+  - ③ **架构与稀疏演进**：采用 **PD 分离**把 128K 巨型 Prefill 彻底隔离出 Decode 池，并在超长上下文基座选型上引入硬件对齐稀疏注意力（如 **DeepSeek NSA / Quest 页级 Top-K 稀疏加载**），把每步 Decode 读取的 KV 字节再砍 4×–8×！
 
 </details>

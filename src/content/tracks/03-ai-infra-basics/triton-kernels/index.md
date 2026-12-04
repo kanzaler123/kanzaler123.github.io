@@ -41,6 +41,14 @@ print(f"Triton 单核融合 HBM 搬运 = {fused_mb:.1f} MiB (2x 趟) -> 理论�
   2. **Block Tile（瓦片程序）**：Triton 面向整块张量切片写代码，不用手工操心单线程坐标；
   3. **FP32 内部累加**：输入可以是 FP16/BF16，但片上求和/指数必须转 FP32，防止溢成 `NaN`。
 
+### 0.4 初学者最易踩中的 3 个认知误区（Myth vs Reality）
+
+| 常见误区（Myth） | 生产真相（Reality） | 忽视它的直接后果 |
+| :--- | :--- | :--- |
+| **误区 1**：“Triton 写的 Softmax / RMSNorm 只要加个 `mask = offs < n_cols`，`other` 随便填默认值 `0.0` 就不会越界出错。” | **越界填充值 `other` 照样参与整块 `tl.max` 和 `tl.sum` 规约！** 对全负数行 `[-2.5, -4.1, ...]`，Softmax 填 `other=0.0` 会把 `tl.max` 错拉到 `0.0` 并让每个越界槽产生 `exp(0)=1.0` 污染分母；而 RMSNorm 虽要填 `0.0`，分母却必须除以真实 `n_cols` 绝不能除以 `BLOCK_SIZE`！ | 在 `N=3000`（非 2 的幂）时静默算出彻底错误的概率分布或被缩小的方差，训练 Loss 不收敛却毫无报错！ |
+| **误区 2**：“我的模型是 BF16/FP16 推理，Triton 算子内部直接全用 BF16 算平方和、指数与累加更快更省寄存器。” | **完全本末倒置！** 归约算子 100% 是 Memory-bound（卡在 HBM 搬运 2B 数据），片上寄存器转 `tl.float32` 算完再转回 BF16 写回 HBM **几乎零降速**；反之直接用 FP16 会让 $x^2 > 65504$ 或 $e^{12}$ 秒爆 `inf/NaN`，直接用 BF16 累加 4096 项会因 7 位尾数吞没小数导致严重精度漂移！ | 推理中途随机爆出全屏 `NaN`，或与官方参考实现误差超标 10×–50×。 |
+| **误区 3**：“有了 `torch.compile`，手写 Triton 算子已经彻底过时；或者反过来，手写 Triton 一定在所有算子上都能吊打 CUTLASS/CUDA。” | **两极误判！** `torch.compile`（Inductor）确实能自动融合规则逐元素/归约算子（覆盖 80% 简单场景）；但面对复杂算法级融合（FlashAttention、PagedAttention、Fused MoE、Split-KV）必须手写 Triton；而压榨 Hopper/Blackwell 最后 15% 极限（Warp Specialization、TMA、自定义寄存器 FP4 反量化）仍需 CUTLASS/CuTe/PTX！ | 要么在简单算子上重复造轮子，要么在复杂核心算子上被默认编译器性能锁死。 |
+
 ## 1. 为什么必须解决它？（第一性原理与真实痛点）
 
 在 Roofline 模型中我们已经看到，LLM 里的非矩阵乘算子（`Softmax`、`RMSNorm`、`LayerNorm`、`RoPE`、`SwiGLU`、`Residual Add`）全部是极度 **Memory-bandwidth-bound** 的（算术强度仅 0.2~2 FLOPs/Byte）。
@@ -117,6 +125,72 @@ Triton 通过三个核心超参掌控底层的 PTX/SASS 生成质量：
 - **`BLOCK_SIZE`**：单 Program 处理的元素数。单行归约类算子取 `next_power_of_2(N)`（当 $N$ 极大如 128K 词表 Softmax 塞不下 SRAM 时，需改为循环分块 Online Softmax）；
 - **`num_warps`**（常见 4 / 8 / 16）：分配给单个 Program 的 Warp 数。增大可提升宽行规约并行度，但每个线程分得的寄存器变少，过高会触发 Register Spilling；
 - **`num_stages`**（常见 2–4）：在含循环的 Kernel（如 MatMul、FlashAttention、Tiled RMSNorm）中开启软件流水线多缓冲，通过硬件 `cp.async` 在计算第 $k$ 块的同时异步预取第 $k+1$ 块数据。
+
+---
+
+### 2.5 全过程数值与片上预算推演（Worked Numerical Walkthrough：HBM 流量 × 越界哨兵 × L2 Swizzle）
+
+#### 推演 1：`4096 × 8192` BF16 Softmax 在 H100（有效带宽 `2.85 TB/s`）上的精确耗时与流量账本
+- 单张量体积 $V = 4096 \times 8192 \times 2\text{ B} = \mathbf{64.0\text{ MiB}}$（约 `67.1 MB`），单次 Kernel Launch 约 `12 µs`：
+  - **未融合朴素 PyTorch（5 个 Kernel）**：总 HBM 流量 $= 8V = 536.9\text{ MB}$，纯访存耗时 $536.9 / 2850 = 0.188\text{ ms}$，叠加 5 次 Launch `0.060 ms` $\implies$ 总耗时 **`~0.248 ms`**（有效带宽仅 `~541 GB/s`，不到 HBM 的 19%！）；
+  - **Triton Fused Softmax（1 个 Kernel）**：总 HBM 流量 $= 2V = 134.2\text{ MB}$，纯访存耗时 $134.2 / 2850 = 0.047\text{ ms}$，仅 1 次 Launch `0.012 ms` $\implies$ 总耗时 **`~0.059 ms`**（有效带宽跃升至 **`~2,275–2,650 GB/s`**，实测提速 **`4.2×`**！）。
+
+#### 推演 2：`n_cols = 3000, BLOCK_SIZE = 4096` 越界哨兵 `other=0.0` 灾难精确手算
+假设某行 3,000 个真实元素全为 `-3.0`（理论每项 Softmax 概率必为 $1/3000 = \mathbf{0.0003333}$），尾部 `1,096` 个越界槽（`col >= 3000`）：
+- **错误填写 `other=0.0`**：`row_max` 被越界 `0.0` 拉高到 `0.0`；真实项 `exp(-3.0 - 0.0) = 0.04979`，但 `1,096` 个越界槽算出 `exp(0.0 - 0.0) = 1.0`！分母变成 $3000 \times 0.04979 + 1096 \times 1.0 = \mathbf{1245.36}$，真实元素输出概率惨跌至 $0.04979 / 1245.36 = \mathbf{0.000040}$（全部 3,000 个真实概率加起来竟然只有 **`0.12`** 而非 `1.0`！！）；
+- **正确填写 `other=-float("inf")`**：`row_max = -3.0`；真实项 `exp(0.0) = 1.0`，1,096 个越界槽 `exp(-inf) = 0.0`！分母精确等于 `3000.0`，每项概率精确为 `0.0003333`，总和严丝合缝等于 **`1.000000`**！
+
+#### 推演 3：Triton 2D MatMul 的 `GROUP_SIZE_M` L2 Cache Swizzle 复用率手算
+假设计算 `M=N=K=4096` 矩阵乘，`BLOCK_M = BLOCK_N = 128`（输出 `32 × 32 = 1024` 个 Block）：
+- **朴素行主序 Launch**：前 32 个 CTA 依次算第 0 行的 `B_0 .. B_31`（需要把整块 `B` 矩阵 `32 MiB` 全部拉进 L2 一次），等算到第 1 行时 `B_0` 已被挤出 L2，32 行共重读 `B` 32 遍；
+- **L2 Swizzle（`GROUP_SIZE_M = 8`）**：按 `8 × 32` 超级分组列优先发射 CTA（8 个同列 CTA 共享同一列 `B_j` 瓦片并同时常驻 SM/L2！），仅需 1 次 HBM 加载 `B_j` 即可被 8 行 `A` 瓦片并发命中 L2，实测 HBM 流量再降 **30%–45%**，MatMul 提速 **10%–18%**！
+
+---
+
+### 2.6 GPU 算子实现路线决策树与工程边界
+
+```mermaid
+flowchart TD
+    Start["面临自定义 GPU 算子性能优化需求"] --> Q1{"是否由规则 PyTorch 逐元素 / 规约算子串联（如 RMSNorm + SiLU + Residual）？"}
+    Q1 -->|"是"| S1["路线 A（首选零维护成本）：torch.compile (TorchInductor 自动生成融合 Triton Kernel)"]
+    Q1 -->|"否（非规则索引 / 跨步分页 / 算法级融合）"| Q2{"是否属于核心大矩阵乘 (GEMM/FP8/FP4) 或 Hopper 极限注意力 (FA3/FlashMLA)？"}
+    Q2 -->|"否（自定义 Softmax / RoPE / Paged KV 写入 / Split-KV / Fused MoE / 反向重算）"| S2["路线 B（80% 算子开发主力）：手写 OpenAI Triton + @triton.autotune + TRITON_INTERPRET=1 验证"]
+    Q2 -->|"是（需压榨最后 15% 极限：Warp Specialization / TMA / PTX 位级反量化）"| S3["路线 C：优先复用 cuBLAS / CUTLASS / DeepGEMM / FlashInfer / ThunderKittens；仅极少数自研写 CUDA C++/PTX"]
+```
+
+---
+
+### 2.7 真实生产事故现场与排障诊断手册（War Stories & Debugging Playbook）
+
+#### 事故 1：对 128K 词表 Cross-Entropy 直接套用单 Pass `BLOCK_SIZE = next_power_of_2(128256) = 131072`，触发编译卡死与 Register Spilling 慢 9×
+
+- **① 事故现象与真实日志**：
+  某团队把 `triton_softmax` 照搬去给 Llama-3（词表 $V = 128,256$）写 Fused Cross-Entropy，结果首次编译卡住 45 秒，运行后有效带宽跌到惨不忍睹的 `110 GB/s`：
+  ```text
+  [TRITON PTX AUDIT] BLOCK_SIZE=131072 -> per-thread registers=255 (MAX!), spill stores=14,336 bytes!
+  [BENCH] Naive PyTorch CE = 2.4 ms | Single-pass Triton(B=131072) = 19.8 ms (8.2x SLOWER!)
+  ```
+- **② 底层根因链**：单个 CTA 尝试把 `131,072 × 4B = 512 KB` FP32 行向量硬塞进单 SM 仅 `256 KB` 的物理寄存器堆，瞬间触发海啸级 **Local Memory Register Spilling**，把片上计算退化成片外显存反复读写！
+- **③ 一线诊断命令**：
+  ```bash
+  # 检查编译后的 PTX 是否出现 .local 内存溢出指令与寄存器用量
+  TRITON_PRINT_AUTOTUNING=1 python -c "import my_op; print(my_op.kernel.asm['ptx'].count('.local'))"
+  ```
+- **④ 生产修复与防回归 CI 门禁**：当列宽 $N > 8192$ 时，必须改为 **Chunked Online Softmax / 分块两遍循环**（如固定 `BLOCK_SIZE = 4096`，参考 `linkedin/Liger-Kernel` `fused_linear_cross_entropy.py` 分块消费词表并直接原地融合梯度计算），彻底消灭 Spilling，带宽回升至 `85%+` 峰值且省掉数 GB `logits` 显存！
+
+#### 事故 2：对非连续转置张量 `x.transpose(0, 1)` 直接按 `col_offsets` 步长 `1` 加载，静默算出完全错误的结果
+
+- **① 事故现象与真实日志**：
+  自定义 Triton RMSNorm 在常规 `[B*S, H]` 张量上所有单元测试全绿，但接入多头特征重排后的非连续张量 `x = raw.transpose(1, 2)`（此时 `x.stride(-1) != 1`！）后，训练 Loss 突然发散到 `12.4` 且无任何报错！
+- **② 底层根因链**：内核里写死了 `x_ptr + row_idx * x_row_stride + col_offsets`（默认假设最内层列步长 `x_col_stride == 1`），遇到非连续视图时按错位地址读进了相邻特征通道的数据！
+- **③ 生产修复与防回归 CI 门禁**：
+  1. 在 Python wrapper 入口显式检查 `if not x.is_contiguous(): x = x.contiguous()`，或者显式传入 `x_col_stride` 参与地址计算；
+  2. **CI 算子契约门禁**：所有 Triton 算子单元测试必须强制覆盖四组奇异用例——**非 2 的幂维度（`N=3001`）、全负数/极大值（`±1e4`）、非连续切片（`x[:, ::2]`）以及空/极小 Batch（`M=1`）**！
+
+#### 事故 3：误用 `time.perf_counter()` 测 Triton 算子且未刷新 L2 Cache，上线真实增益缩水一半
+
+- **① 事故现象**：在 `M=128, N=1024`（仅 256 KB）上循环 1000 次计时测出“Triton 跑出 4,200 GB/s”，合入线上大模型后真实提速远不如预期。
+- **② 根因与修复**：256 KB 全驻留在 L2 Cache 内且未统计 L2 冷启延迟；严格统一使用 `triton.testing.do_bench(fn, warmup=25, rep=100)`（自动刷新 L2 Cache 并在 GPU Event 上取稳态中位数），并按真实生产张量尺寸（`M >= 4096`）验收有效带宽达标率。
 
 ## 3. 工程实战与最小可运行代码
 
@@ -232,6 +306,23 @@ if __name__ == "__main__":
     main()
 ```
 
+#### 预期定量基准输出参考表（`M=4096, BF16`，RTX 4090 / H100 量级）
+
+| Op / Shape | Naive PyTorch 有效带宽 | PyTorch 内置 / Compile | **Triton Fused 有效带宽** | 相对 Naive 提速 |
+| :--- | :---: | :---: | :---: | :---: |
+| **`Softmax (4096×4096)`** | ~`180–220 GB/s` (4090) / ~`650 GB/s` (H100) | ~`720 GB/s` / ~`2,300 GB/s` | **`760–840 GB/s` / `2,550–2,850 GB/s`** | **`3.5×–4.2×`** |
+| **`RMSNorm (4096×8192)`** | ~`200–250 GB/s` (4090) / ~`780 GB/s` (H100) | ~`740 GB/s` / ~`2,400 GB/s` | **`780–850 GB/s` / `2,600–2,900 GB/s`** | **`3.1×–3.8×`** |
+
+#### Triton 算子研发与上线 8 项核对清单
+- [ ] 是否先用 `TRITON_INTERPRET=1` 在 CPU 上完成越界掩码与边界逻辑单步排错？
+- [ ] `tl.load` 的越界哨兵 `other` 是否按算子语义严格设置（Softmax 为 `-float("inf")`，RMSNorm 为 `0.0` 且分母除以真实 `n_cols`）？
+- [ ] FP16/BF16 输入的规约与非线性运算是否全部在片上转 `tl.float32` 累加后再转回低精度写回？
+- [ ] Python Wrapper 是否对非连续输入做了 `.contiguous()` 保护或显式传入所有维度的 `stride`？
+- [ ] 宽行（$N > 8192$）是否改为分块循环（Chunked/Online）防止 `BLOCK_SIZE` 撑爆寄存器触发 `.local` Spilling？
+- [ ] 单元测试是否覆盖奇异非对齐尺寸（`3001`）、全负数、极大值及 `torch.allclose` 精度门槛？
+- [ ] 2D MatMul / Fused MoE 是否启用 `GROUP_SIZE_M` L2 Swizzle 并用 `@triton.autotune` 搜索 `(BLOCK, num_warps, num_stages)`？
+- [ ] 性能基准是否统一用 `triton.testing.do_bench`（自动刷 L2）并检查 `kernel.asm["ptx"]` 确认 0 Spill 与 `ld.global.v4` 向量化？
+
 ## 4. 融通精讲：开源书 × 公开课 × 标杆源码 × 论文合流
 
 ### 4.1 多源知识融通（统一视角与关键洞察）
@@ -300,13 +391,16 @@ if __name__ == "__main__":
 | 生产源码 | `nano-vllm` / `sglang` / `vllm` | `store_kvcache_kernel`、`decode_attention.py`（Split-KV）与 `fused_moe.py`（Grouped GEMM） | [nano-vllm](https://github.com/GeeeekExplorer/nano-vllm) · [sglang](https://github.com/sgl-project/sglang) · [vllm](https://github.com/vllm-project/vllm) |
 
 ## 5. 知识掌握清单
-- [ ] 讲清楚 Triton Block-level SPMD 编程模型与 CUDA Thread-level 编程模型的分工差异
-- [ ] 熟练运用 `tl.program_id`、`tl.arange`、2 的幂 `BLOCK_SIZE`、`mask`、`other` 与 `tl.load`/`tl.store`
-- [ ] 能定量算出朴素 PyTorch Softmax / RMSNorm 的 HBM 往返次数，以及融合后的理论加速比（3.5×–4×）
-- [ ] 深刻理解为什么 FP16/BF16 归约与 `exp` 必须在片上转 `tl.float32` 累加，且知道 `other=-inf` 的坑
-- [ ] 掌握 `@triton.autotune` 中 `BLOCK_SIZE`、`num_warps`、`num_stages` 对寄存器、占用率和异步流水线的影响
-- [ ] 掌握 `torch.allclose`（合理设置 BF16/FP16 `atol/rtol`）与 `triton.testing.do_bench` 的规范评测方法
-- [ ] 客观认知 Triton 的能力边界，知道何时仍需回退 CUDA / CUTLASS / CuTe
+- [ ] **[L1]** 讲清楚 Triton Block-level SPMD 编程模型与 CUDA Thread-level 编程模型的分工差异
+- [ ] **[L1]** 熟练运用 `tl.program_id`、`tl.arange`、2 的幂 `BLOCK_SIZE`、`mask`、`other` 与 `tl.load`/`tl.store`
+- [ ] **[L1]** 能定量算出朴素 PyTorch Softmax / RMSNorm 的 HBM 往返次数（$8V / 7V \to 2V$），以及融合后的理论加速比（3.5×–4×）
+- [ ] **[L2]** 深刻理解为什么 FP16/BF16 归约与 `exp` 必须在片上转 `tl.float32` 累加，且能手算 `other=0.0` 对全负数行造成的灾难误差
+- [ ] **[L2]** 掌握 `@triton.autotune` 中 `BLOCK_SIZE`、`num_warps`、`num_stages` 对寄存器、占用率和异步流水线的影响，能识别宽行 Spilling 陷阱
+- [ ] **[L2]** 掌握 Triton 编译流水线 `Python AST -> TTIR -> TTGIR (Blocked/Swizzled/MMA) -> LLVM -> PTX/SASS` 及 `TRITON_INTERPRET=1` 调试法
+- [ ] **[L2]** 掌握 `torch.allclose`（含奇异尺寸、非连续张量、全负数覆盖）与 `triton.testing.do_bench` 的规范评测方法
+- [ ] **[L3]** 理解 2D MatMul 中 `GROUP_SIZE_M` L2 Swizzle 块重排对提升 L2 缓存命中率的定量原理
+- [ ] **[L3]** 读懂生产级三大 Triton 算子：`nano-vllm` `store_kvcache_kernel`、`sglang` Split-KV `decode_attention` 与 `vllm` `fused_moe_kernel`
+- [ ] **[L3]** 客观认知 `torch.compile`、手写 Triton 与 CUTLASS/CuTe/CUDA 的能力边界，能针对具体算子选出最高 ROI 实现路线
 
 ## 6. 单卡动手 Lab
 > **TDD Kata 快速入口**：先在 `./labs/exercise.py` 实现 Block-Tiled Fused Softmax & RMSNorm 及 HBM 流量计数器，再运行 `python scripts/run-labs.py --node triton-kernels`（`--mode bugs` 复现 `other=0.0` 全负数崩溃与 FP16 溢出）。
@@ -322,6 +416,11 @@ if __name__ == "__main__":
 ### Lab 2：为大维度（$N = 32768$）实现带 `@triton.autotune` 的分块（Tiled）RMSNorm
 1. 当 $N = 32768$ 或 $65536$（如超宽 FFN 或词表投影）时，单次 `BLOCK_SIZE = next_power_of_2(N)` 会塞爆单 SM 寄存器导致性能断崖下跌甚至编译失败。
 2. 在 `./labs/triton_tiled_rmsnorm.py` 中使用 `for off in range(0, n_cols, BLOCK_SIZE):` 两遍循环（第一遍片上累加平方和求 `rstd`，第二遍乘 `rstd * w` 写回），并用 `@triton.autotune` 自动搜索 `BLOCK_SIZE in [1024, 2048, 4096]` 与 `num_warps in [4, 8]` 的最优组合。
+
+### Stretch Challenges（生产级算子进阶挑战）
+1. **Challenge 1 · Fused Residual Add + RMSNorm 前反向（`torch.autograd.Function` 完整闭环）**：手写 `RMSNorm` 反向核函数，按 CS336 范式避免在每行内循环里直接对全局 `dw` 调高竞争 `tl.atomic_add`，改为局部缓冲 + 第二阶段归约，并通过 `torch.autograd.gradcheck` 校验。
+2. **Challenge 2 · Fused Chunked Online Softmax（支持 $V = 128,256$ 词表零 Spilling）**：用 `BLOCK_SIZE = 4096` 循环两遍实现支持 128K 词表的无溢出 Online Softmax，对比 `BLOCK_SIZE=131072` 的编译耗时、PTX `.local` 计数与实测带宽。
+3. **Challenge 3 · 复现 `Liger-Kernel` 风格 Fused SwiGLU (`silu(gate) * up`)**：将 Llama/Qwen FFN 的 `SiLU` 与逐元素乘法融合进单个 Triton Kernel（同时写出前向与反向），测算 32 层模型端到端训练显存与步时收益。
 
 ## 7. 过关自检题（含折叠参考要点）
 
@@ -364,5 +463,55 @@ Triton 屏蔽了线程级地址合并计算、Shared Memory 静态布局与 Bank
 1. **Warp Specialization（Warp 特化）**：将同一 Block 内不同 Warp Group 分工为“专职 TMA 异步搬运生产者”与“专职 WGMMA 计算消费者”，配合硬件异步屏障（`mbarrier`）实现极致重叠；
 2. **自定义寄存器重排（Register Layout）**：例如 W4A16/FP4 在寄存器内用位运算做极速反量化（`lop3` / `prmt` PTX 指令）并无缝喂给 Tensor Core 片段；
 3. **跨 CTA 分布式 Shared Memory（Cluster DSMEM）与精细 Persistent Kernel 调度**。因此工程最佳实践是：**80% 融合与原型用 Triton，最核心的 20% 热点大算子（GEMM / FA3 / FlashMLA）调 CUTLASS/CuTe 库或手写 CUDA**。
+
+</details>
+
+5. **【L2 · 反向传播工程】在手写 Triton RMSNorm 反向算子计算权重梯度 `dw` 时，有 `M = 4096` 个行 Block 都需要向长度为 `N = 4096` 的同一个向量 `dw` 累加贡献。为什么直接在内循环调用 `tl.atomic_add(dw_ptr + cols, partial_dw)` 会让性能雪崩？标准工业解法是什么？**
+
+<details><summary>参考思路与关键要点</summary>
+
+- **高竞争原子锁串行化**：4,096 个并发 Block 同时对同一组 4,096 个地址发起 HBM 原子浮点加法，所有请求在 L2 原子操作单元排队串行执行，延迟暴涨 5×–15×！
+- **标准两阶段无冲突归约（如 `Liger-Kernel` / CS336）**：① Stage 1 让固定数量（如 `SM_COUNT` = 132 个）的 Persistent Block 各自处理多行并把累加结果写入专属缓冲行 `partial_dw[sm_id, :]`（零原子竞争！）；② Stage 2 用极轻量 Kernel 对 `[132, N]` 沿第 0 维求和写回最终 `dw`（仅 132 行，耗时 `< 10 µs`）！
+
+</details>
+
+6. **【L2/L3 · 代码排障审计】下面这段 Triton 融合 RMSNorm 算子在 `N = 4096` 连续张量上能通过，但在线上遇到了 3 个隐藏 Bug，请 2 分钟内全部指出：**
+
+```python
+@triton.jit
+def buggy_rmsnorm(out_ptr, x_ptr, w_ptr, stride, n_cols, eps, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = tl.arange(0, BLOCK)
+    x = tl.load(x_ptr + pid * stride + offs, mask=offs < n_cols)          # Bug 1
+    w = tl.load(w_ptr + offs, mask=offs < n_cols, other=0.0)
+    mean_sq = tl.sum(x * x, axis=0) / BLOCK                               # Bug 2 & Bug 3
+    out = x * tl.rsqrt(mean_sq + eps) * w
+    tl.store(out_ptr + pid * stride + offs, out, mask=offs < n_cols)
+```
+
+<details><summary>参考思路与 3 处 Bug 逐一拆解</summary>
+
+1. **Bug 1（漏设 `other=0.0`）**：当 `n_cols` 不是 2 的幂时，`mask=offs < n_cols` 屏蔽掉的尾部槽位默认包含未定义垃圾值（甚至残留 `NaN`），直接污染 `tl.sum(x * x)`！必须加 `other=0.0`。
+2. **Bug 2（未在片上转 `tl.float32` 累加）**：如果输入 `x` 是 FP16/BF16，直接做 `x * x` 和 `tl.sum` 会触发 FP16 平方溢出 `inf/NaN` 或 BF16 大数吃小数精度崩塌！必须 `.to(tl.float32)` 算完再转回目标精度写回。
+3. **Bug 3（分母错除以 `BLOCK` 而非 `n_cols`）**：当 `n_cols = 3000, BLOCK = 4096` 时，除以 `4096` 会把真实均方值缩小 $3000/4096 = 0.732\times$，导致输出整体放大 $1.17\times$！必须除以真实列数 `n_cols`。
+
+</details>
+
+7. **【L3 · Staff 级 3 轮连环算子设计追问】你所在的大模型推理引擎团队准备用 Triton 打造一套覆盖 Llama-3 / DeepSeek-V3 的自定义算子库，面试官连续三轮压测追问：**
+   - **Turn 1**：对于 Transformer 每层都跑的 `Residual Add + RMSNorm + FP8 动态量化（算 per-token scale 并写出 FP8 激活）`，请算清未融合（3 个 PyTorch Kernel）vs 单 Triton 融合核的 HBM 流量差，以及融合核里必须怎么处理 FP8 `max_abs` 规约？
+   - **Turn 2**：面对 `DeepSeek-V3` 256 个路由专家的 MoE 层，为什么不能用 Python 循环调 256 次 `torch.matmul`，而必须用 vLLM 风格的 `moe_align_block_size + fused_moe_kernel`？在 `Batch = 4` 小并发下这个方案会暴露什么新浪费？
+   - **Turn 3**：上线后发现你写的 Triton 算子在首次收到新序列长度或新 Batch 时，请求 TTFT 突然卡顿 800 ms——这属于什么问题，你如何在生产引擎里做到冷启动与运行期 0 编译抖动？
+
+<details><summary>参考思路与 Staff 级三轮连环应答框架</summary>
+
+- **Turn 1（三合一融合 + FP8 Per-Token 动态缩放）**：
+  - 未融合 3 步（`Add`: 读 2 写 1 = `3V`；`RMSNorm`: 读 1 写 1 = `2V`；`Dynamic FP8 Quant`: 读 1 BF16 写 0.5 FP8 = `1.5V`）合计 **`6.5V`**（外加 3 次 Launch）；
+  - 单核融合：读 `x` 与 `residual`（`2V`），片上 FP32 完成 `h = x + residual`（写回新的 `residual` `1V`）、算 `y = rmsnorm(h) * w`、立刻在片上寄存器求该行 `row_scale = tl.max(tl.abs(y), axis=0) / 448.0`（E4M3 最大有限值 `448`），将 `y / row_scale` 转 FP8 写出（`0.5V` + 标量 scale）——总流量压至 **`3.5V`（近 2× 提速且省掉 2 个中间大张量分配）**！
+- **Turn 2（Grouped MoE 融合与小 Batch 填充浪费）**：
+  - 256 次独立 `matmul` 会制造 `256 × 15 µs ≈ 3.8 ms` 的纯 Launch 气泡且每小核连 10 个 SM 都填不满；`moe_align_block_size` 按专家聚桶并对齐 `BLOCK_SIZE_M` 让单次 `fused_moe_kernel` 铺满全卡 SM。
+  - **小 Batch 痛点**：当 `B = 4, top_k = 8` 时共 32 个 Token 散落在 ~30 个不同专家，每个专家仅 1 个有效 Token 却被迫按 `BLOCK_SIZE_M = 16` 填充 15 行空算（空算率高达 `93.75%`！）；解法是小 Batch 时将 `BLOCK_SIZE_M` 调至最小（16）并切走专门的 **Low-Batch GEMV / Split-K Grouped Kernel**，或靠超大并发 EP 把单专家 Token 数拉高！
+- **Turn 3（JIT 冷编译抖动根治）**：
+  - 800 ms 尖刺是 **Triton JIT 首次遇到新 `constexpr` 签名或 `@triton.autotune` 现场跑几十组配置测速**导致的！
+  - **生产零抖动三件套**：① 把随请求变化的维度（如 `n_rows` / `seq_len`）设为普通运行期参数而非 `tl.constexpr`，对 `autotune` 的 `key` 仅保留少量离散桶（如模型隐藏维 `N`）；② 镜像构建或服务启动 Ready 探针前完成 **AOT 离线预编译 + 预热全部分桶签名**，并挂载持久化 Triton 编译缓存卷（`TRITON_CACHE_DIR`）；③ 生产推理严禁线上现跑 `autotune`，改为离线标定好的静态 JSON 配置表查表分发！
 
 </details>

@@ -44,6 +44,14 @@ for B in (1, 16, 128, 512):
   2. **硬件拐点（Ridge Point）**：算力峰值 ÷ 带宽峰值，跨过这条线才算真正用满 GPU；
   3. **Memory-bound vs Compute-bound**：前者靠量化/融合/凑 Batch 治，后者靠更高算力/更低精度治，绝不能治错病。
 
+### 0.4 初学者最易踩中的 3 个认知误区（Myth vs Reality）
+
+| 常见误区（Myth） | 生产真相（Reality） | 忽视它的直接后果 |
+| :--- | :--- | :--- |
+| **误区 1**：“把整张 Transformer 的总 FLOPs 除以总 HBM Bytes，算出一个全局平均 AI > 300，就认定整网是 Compute-bound。” | **严重违反凸函数不等式！** 真实总耗时是逐算子累加 $\sum_i \max(T_{\text{math},i}, T_{\text{mem},i})$，而不是 $\max(\sum T_{\text{math},i}, \sum T_{\text{mem},i})$！哪怕大 GEMM 算力吃满，夹在中间的 100 多个未融合 RMSNorm / RoPE / Softmax / Residual 仍可能吃掉整网 30%–45% 的墙钟耗时。 | 误判瓶颈，放着极度 Memory-bound 的 Norm/Attention 不融合，对着已达 90% 的 GEMM 徒劳调参。 |
+| **误区 2**：“W4A16 权重量化把权重缩小 4 倍，所以在任何 Batch Size 下都一定比 BF16 或 FP8 更快。” | W4A16 仅缩小了读取字节（在斜坡上把低 Batch 延迟砍到 1/4，把临界批大小左移至 $B_{\text{crit}}/4$）；但一旦并发批大小跨过 $B^*$ 进入 Compute-bound 屋顶，W4A16 仍要反量化成 FP16 走 BF16/FP16 算力顶，**既附带反量化指令开销，又吃不到 FP8 翻倍的 Tensor Core 屋顶**！ | 高并发批量推理或长 Prefill 盲目上 W4A16，实测吞吐反而比原生 FP8（W8A8）慢 **1.8×–2.3×**！ |
+| **误区 3**：“训练日志里 HFU 达到 62%，说明我的训练集群效率很高、已经接近硬件极限。” | **绝不能把 HFU（Hardware FLOPs Utilization）当 MFU（Model FLOPs Utilization）！** 开启全层 Activation Checkpointing 会凭空多算 33% 前向重算（$6P \to 8P$），未做 Sequence Packing 的 Padding 也在空烧 Tensor Core；HFU 62% 对应的有效 MFU 可能只有惨淡的 **38%**！ | 对外汇报虚高利用率掩盖了严重的 Padding 浪费与冗余重算，白白多烧数百万美元训练卡时。 |
+
 ## 1. 为什么必须解决它？（第一性原理与真实痛点）
 
 新手做 GPU 优化最常踩的坑是**治错病**：对着一个 `LayerNorm` 或 Batch=1 的 LLM Decode 拼命调 Tensor Core / FP8 算力，耗时纹丝不动；或者对着已经 Compute-bound 的大尺寸 Prefill GEMM 纠结减少少量激活访存，收益几乎为零。根本原因在于没有量化<strong>计算量（FLOPs）</strong>与<strong>片外显存搬运量（Bytes）</strong>的比值。
@@ -164,6 +172,82 @@ Transformer 95% 以上的计算发生在形如 $Y = X W$ 的线性层，其中�
   若序列长度为 $S$，因果 Self-Attention（$QK^T$ 与 $PV$，下三角占一半）额外贡献 $2 L S d_{\text{model}}$ FLOPs/token（即整个长度为 $S$ 的 Prefill 额外增加 $2 L S^2 d_{\text{model}}$ FLOPs）。当 $S \ll 6 d_{\text{model}}$ 时线性层占绝对主导。
 - **训练单步（Forward + Backward，每 Token）**：反向传播需要算对激活的梯度 $\nabla_X$（$2P$）和对权重的梯度 $\nabla_W$（$2P$），总计 **$2P + 4P = 6P$**（若开启全层 Activation Checkpointing 重算前向，则增至 **$8P$**）。
 
+---
+
+### 2.4 全过程定量推演（Worked Numerical Walkthrough：Llama-3-8B 在 H100 上三种精度的完整 Roofline 爬坡与临界翻转）
+
+设部署目标为 **Llama-3-8B**（非词表参数 $P = 7.0\text{B}$，$L=32, d=4096$），硬件为 **1×H100 SXM5**（经验有效屋顶取理论 85%：$\pi_{\text{BF16}} = 840\text{ TFLOPS}$，$\pi_{\text{FP8}} = 1,680\text{ TFLOPS}$，$\beta_{\text{HBM}} = 2.85\text{ TB/s}$），忽略少量短序列 KV 读取，完整手算 **BF16 (W16A16)**、**W4A16 (Marlin)** 与 **FP8 (W8A8)** 三种精度在不同有效 Batch $B$ 下的单步耗时与吞吐：
+
+1. **经验硬件拐点与临界 Batch Size $B_{\text{crit}}$**：
+   - **BF16（$b_w=2$）**：$\text{AI}^*_{\text{BF16}} = 840 / 2.85 = \mathbf{294.7\text{ F/B}} \implies B_{\text{crit}} \approx \mathbf{295}$；
+   - **W4A16（$b_w=0.5$，仍走 BF16 屋顶 840 TF）**：$\text{AI}_{\text{W4}} \approx 4B = 294.7 \implies B_{\text{crit}} \approx \mathbf{74}$（左移 **4×**！）；
+   - **FP8（$b_w=1$，屋顶翻倍至 1,680 TF）**：$\text{AI}^*_{\text{FP8}} = 1680 / 2.85 = \mathbf{589.5\text{ F/B}}$，且 $\text{AI}_{\text{FP8}} \approx 2B \implies B_{\text{crit}} \approx \mathbf{295}$！
+2. **多档 Batch 单步耗时（`ms`）与整卡吞吐（`tok/s`）精确对账表**：
+
+| 有效批大小 $B$ | BF16 单步耗时 / 吞吐 (`14 GB` 权重) | W4A16 单步耗时 / 吞吐 (`3.5 GB` 权重) | FP8 W8A8 单步耗时 / 吞吐 (`7 GB` 权重) | 当前最优精度胜者 |
+| :---: | :---: | :---: | :---: | :--- |
+| **$B = 1$** (极速单流) | `4.91 ms` / `204 tok/s` (Mem) | **`1.23 ms` / `814 tok/s` (Mem)** | `2.46 ms` / `407 tok/s` (Mem) | **W4A16 完胜**（快 BF16 `4×`、快 FP8 `2×`！） |
+| **$B = 32$** (中小并发) | `4.91 ms` / `6,517 tok/s` (Mem) | **`1.23 ms` / `26,016 tok/s` (Mem)** | `2.46 ms` / `13,008 tok/s` (Mem) | **W4A16 完胜**（仍未触顶，单流延迟最稳） |
+| **$B = 128$** (中高并发) | `4.91 ms` / `26,069 tok/s` (Mem) | `2.13 ms` / `60,000 tok/s` (**已撞 840TF 顶!**) | `2.46 ms` / `52,032 tok/s` (Mem) | **W4A16 略胜，但已逼近与 FP8 交叉点！** |
+| **$B = 200$** (高并发临界) | `4.91 ms` / `40,733 tok/s` (Mem) | `3.33 ms` / `60,000 tok/s` (Compute 锁顶) | **`2.46 ms` / `81,301 tok/s` (Mem 爬坡中)** | **FP8 正式反超 W4A16！**（交叉点精确在 $B = 148$！） |
+| **$B = 512$ / Prefill** | `8.53 ms` / `60,000 tok/s` (Compute) | `8.53 ms` / `60,000 tok/s` (+反量化略慢) | **`4.27 ms` / `120,000 tok/s` (Compute)** | **FP8 绝对碾压**（吞吐为 W4A16/BF16 的 **2.0×**！） |
+
+> **W4A16 vs FP8 精确交叉点公式**：令 W4A16 算力上限耗时 $\frac{2PB}{\pi_{\text{BF16}}}$ 等于 FP8 带宽下限耗时 $\frac{P \cdot 1}{\beta_{\text{HBM}}}$，即得：
+> $$B_{\text{cross}}(\text{W4A16 vs FP8}) = \frac{\pi_{\text{BF16}}}{2 \cdot \beta_{\text{HBM}}} = \frac{1}{2} \text{AI}^*_{\text{BF16}} \approx \mathbf{148}$$
+> 只要你的线上有效 Decode Batch（或 Chunked Prefill 混合 Token 数）超过 `148`，**FP8 W8A8 全面反杀 W4A16**！这就是为什么 H100 大集群生产部署几乎清一色选 FP8，而单卡低并发/本地工作站偏爱 W4A16！
+
+---
+
+### 2.5 Roofline 诊断决策树与多层优化天花板矩阵
+
+```mermaid
+flowchart TD
+    Start["拿到慢算子或慢模型部署配置"] --> M1["实测 FLOPs、有效 HBM Bytes 与硬件 AI*"]
+    M1 --> Pos{"工作点落在 Roofline 图的哪个区域？"}
+    Pos -->|"远低于屋顶线与斜坡（垂直落后 > 40%）"| Vert["先垂直破壁（还没碰到物理墙！）"]
+    Vert --> V1["排查 4 大隐形杀手：CPU Launch 气泡 (CUDA Graph) / 非合并访存 / SM 尾波闲置 / Register Spill"]
+    Pos -->|"紧贴左侧斜坡（Memory-bound, AI < AI*）"| Right["向右上方平移（增大 AI = FLOPs / Bytes）"]
+    Right --> R1["算子层：Kernel Fusion 消中间 HBM 读写 / SRAM Tiling"]
+    Right --> R2["系统层：Continuous Batching 凑大 B / Speculative Decoding 自构造 Batch"]
+    Right --> R3["压缩层：W4A16 权重量化 / GQA & MLA & FP8 KV 缩减读取字节"]
+    Pos -->|"紧贴水平屋顶（Compute-bound, AI >= AI*）"| Up["抬高屋顶或砍算法 FLOPs"]
+    Up --> U1["硬件/精度：升级 FP8 / FP4 Tensor Core（屋顶直接 2x-4x！）"]
+    Up --> U2["算法层：MoE 稀疏激活 / Prefix Cache 零重算 / 因果上三角跳过"]
+```
+
+---
+
+### 2.6 真实生产事故现场与排障诊断手册（War Stories & Debugging Playbook）
+
+#### 事故 1：对着 Memory-bound 的低并发 Decode 服务盲目从 A100 升级 H100 并切 FP8 算力（却忘把权重转为 FP8），单流延迟几乎零提升
+
+- **① 事故现象与真实日志**：
+  某团队低并发（$B=2$）70B 客服助手觉得响应慢，斥巨资把推理机从 2×A100 换成 2×H100（标称算力飙升 3.17×！），却依然加载 BF16 权重。上线一测 TPOT 仅从 `35 ms` 降到 `21 ms`（1.6×），远不如预期 3×+：
+  ```text
+  [DIAGNOSIS] 70B BF16 on 2xH100 (B=2): AI = 2.0 FLOPs/Byte << AI*(295)!
+  [UTILIZATION] Tensor Core SOL = 0.7%, HBM3 BW SOL = 86.2% (100% MEMORY-BOUND!)
+  ```
+- **② 底层根因链**：$B=2$ 的 Decode 算术强度仅 `2 FLOPs/B`，完全贴死在 HBM 斜坡最底端，H100 涨的 3.17× 算力压根用不上，收益 100% 来自 HBM3 带宽比 HBM2e 涨的 `3.35 / 2.04 = 1.64×`！
+- **③ 生产修复与防回归 CI 门禁**：对低并发延迟敏感业务，真正高 ROI 的手段是 **减少每步读取字节**（启用 **W4A16 Marlin** 或 **FP8 权重量化**直接把读权重耗时再砍半/砍至 1/4）+ **EAGLE-3 投机解码**（把单请求 $M=1$ 扩成 $M=\gamma+1$ 免费白嫖斜坡算力）；在任何硬件选型评审前强制提交一页 Roofline 定量测算表！
+
+#### 事故 2：把含全层重算与 Padding 的 HFU 报成 MFU，掩盖了 45% 的训练集群算力黑洞
+
+- **① 事故现象与真实日志**：
+  某 64 卡 H100 预训练任务用 `FlopCounterMode` 统计每步实际执行的 FLOPs 除以 `step_time` 报出“集群利用率 58%”。三个月后复核有效训练 Tokens 吞吐，发现每卡实际吞吐比同尺寸公开基线慢了整整 40%！
+  ```text
+  [AUDIT] Reported HFU = 58.0% (counted 8ND w/ full recompute + 32% right-padding wasted tokens!)
+  [TRUE MFU] 6 * N * D_valid / (step_time * 989 TF) = 58.0% * (6/8) * 0.68 = 29.6% MFU!!
+  ```
+- **② 底层根因链**：把包含重算（$8/6 = 1.33\times$）和空白 `<pad>` Token（32% 废算）的硬件执行量当成了模型有效贡献，制造了虚假繁荣。
+- **③ 生产修复与防回归 CI 门禁**：训练监控强制按公式 $\text{MFU} = \frac{(6 P + 6 L S_{\text{valid}} d) \cdot D_{\text{valid}}}{T_{\text{step}} \cdot N_{\text{gpu}} \cdot \pi_{\text{peak}}}$ 仅对**非 Padding 真实 Token**统计有效 MFU；开启 Sequence Packing 消灭 32% Padding 浪费，并把全层重算改为选择性重算（Selective Checkpointing），真实 MFU 从 29.6% 一举拉升至 **51.4%**！
+
+#### 事故 3：对 $M=1..64$ 的小权重矩阵测 Roofline 落入 L2 Cache，错把临界 Batch 算偏 3 倍
+
+- **① 事故现象与真实日志**：
+  工程师用 `(4096, 4096)` BF16 权重（仅 `32 MiB`）在 RTX 4090（72 MiB L2）上跑 `M=1..64` GEMM，测得 `M=1` 有效带宽 `2,950 GB/s`，反推出临界 Batch $B_{\text{crit}} \approx 52$，导致线上配低 `max_num_seqs=48` 严重欠载！
+- **② 底层根因链**：32 MiB 权重全程驻留在 L2 里没回 HBM，把 L2 带宽错当成 HBM 带宽算小了硬件拐点 $\text{AI}^* = \pi/\beta$。
+- **③ 生产修复**：测真实大模型的 Roofline 斜坡必须把模拟权重扩大到 `>= 256 MiB`（或循环遍历 8 个不同权重矩阵轮流相乘打穿 L2），才能还原真实 7B–70B 模型逐层流式读 HBM 的物理行为。
+
 ## 3. 工程实战与最小可运行代码
 
 下面的 `roofline_bench.py` 在你的单卡上实测 `VectorAdd`、`LayerNorm`、`Softmax` 以及不同 $M$（1 到 4096）下的 BF16 GEMM，自动标定本机 Roofline 拐点并生成高清对数坐标 Roofline 图 `roofline.png`。
@@ -261,6 +345,26 @@ if __name__ == "__main__":
     main()
 ```
 
+#### 预期单卡 Roofline 实测参考表（RTX 4090 / A100 / H100 量级）
+
+| Operator | 理论 AI (`FLOPs/B`) | 物理瓶颈区 | RTX 4090 预期 TFLOPS / 带宽 | H100 SXM5 预期 TFLOPS / 带宽 |
+| :--- | :---: | :---: | :---: | :---: |
+| **`VectorAdd` (64 MiB)** | `0.17` | Memory-bound | `0.14 TF` / `~840 GB/s` | `0.48 TF` / `~2,850 GB/s` |
+| **`Softmax` (Fused)** | `1.25` | Memory-bound | `1.00 TF` / `~800 GB/s` | `3.30 TF` / `~2,650 GB/s` |
+| **`GEMM M=1` (击穿 L2 后)** | `1.00` | Memory-bound | `0.85 TF` / `~850 GB/s` | `2.80 TF` / `~2,800 GB/s` |
+| **`GEMM M=64`** | `62.1` | 斜坡爬坡（吞吐涨 ~60×） | `52 TF` / `~830 GB/s` | `175 TF` / `~2,810 GB/s` |
+| **`GEMM M=1024 / 4096`** | `683 / 1365` | **Compute-bound 屋顶** | **`145–155 TF`** | **`820–880 TF`** |
+
+#### Roofline 性能建模 8 项核对清单
+- [ ] 做任何算子/模型优化前，是否先手算了理论 FLOPs、最小 HBM Bytes 与 $\text{AI}$ vs $\text{AI}^*$？
+- [ ] 多算子整网估算是否采用逐层累加 $\sum_i \max(T_{\text{math},i}, T_{\text{mem},i})$ 而非错误的全局平均 AI？
+- [ ] 是否明确区分了 **MFU（有效模型算力利用率）** 与包含重算/Padding 的 **HFU**？
+- [ ] 在做低精度选型（BF16 vs W4A16 vs FP8）时，是否算清了并发批大小 $B$ 相对交叉点 $B_{\text{cross}} = \text{AI}^*_{\text{BF16}}/2$ 的位置？
+- [ ] 长上下文估算是否计入了因果 Attention 项 $2 L S^2 d$ 并检验是否跨越临界长度 $s_{\text{crossover}} \approx 12 d$？
+- [ ] 多卡扩展评估是否纳入了第三维 **通信 Roofline**（NVLink ~2,200 FLOPs/B vs IB ~20,000 FLOPs/B）？
+- [ ] 真机打点测试是否对小矩阵做了 L2 Cache 冲刷，防止测出高于 HBM 上限的假带宽？
+- [ ] 当实测点远低于 Roofline 外包络线时，是否优先排查非合并访存、CPU Launch 气泡、Wave Quantization 与 Register Spilling？
+
 ## 4. 融通精讲：开源书 × 公开课 × 标杆源码 × 论文合流
 
 ### 4.1 多源知识融通（统一视角与关键洞察）
@@ -349,12 +453,16 @@ if __name__ == "__main__":
 | 经典论文 | Williams et al. (CACM 2009) | *Roofline* 原论文：$\text{OI}^* = \pi/\beta$、分层算力/带宽天花板与垂直/右移优化策略 | `papers/README.md` (`roofline-arithmetic`) |
 
 ## 5. 知识掌握清单
-- [ ] 牢记算术强度 $\text{AI} = \text{FLOPs}/\text{Bytes}$ 与硬件拐点 $\text{AI}^* = \pi_{\text{peak}}/\beta_{\text{HBM}}$ 的定义及物理单位
-- [ ] 能不查表估算出 RTX 4090 / A100 / H100 在 BF16 与 FP8 下的 $\text{AI}^*$ 数量级
-- [ ] 能独立推导出 $(M, K)\times(K, N)$ GEMM 的算术强度公式，以及小 Batch 近似 $\text{AI} \approx 2B/b$
-- [ ] 理解为什么 $M=1$ 的 MatVec 算术强度约等于 1 FLOP/Byte，而 $M$ 增至 64 时耗时几乎不变
-- [ ] 掌握 Transformer 推理单 Token 近似 $2P$ FLOPs、训练单 Token 近似 $6P$ FLOPs 的推导及 Attention 项修正
-- [ ] 能根据算子落在 Roofline 图上的位置（斜坡上、屋顶上、或远低于屋顶线）精准诊断瓶颈与对应优化手段
+- [ ] **[L1]** 牢记算术强度 $\text{AI} = \text{FLOPs}/\text{Bytes}$ 与硬件拐点 $\text{AI}^* = \pi_{\text{peak}}/\beta_{\text{HBM}}$ 的定义及物理单位
+- [ ] **[L1]** 能不查表估算出 RTX 4090 / A100 / H100 在 BF16 与 FP8 下的 $\text{AI}^*$ 数量级与临界批大小 $B_{\text{crit}}$
+- [ ] **[L1]** 能独立推导出 $(M, K)\times(K, N)$ GEMM 的算术强度公式，以及小 Batch 近似 $\text{AI} \approx 2B/b_w$
+- [ ] **[L2]** 理解为什么 $M=1$ 的 MatVec 算术强度约等于 1 FLOP/Byte，而 $M$ 增至 64 时耗时几乎不变、吞吐暴涨 60×
+- [ ] **[L2]** 能精确推导 **W4A16 vs FP8 (W8A8)** 的并发吞吐交叉点 $B_{\text{cross}} \approx \text{AI}^*_{\text{BF16}}/2$（H100 约 148）
+- [ ] **[L2]** 掌握 Transformer 推理单 Token 近似 $2P$ FLOPs、训练单 Token 近似 $6P$ FLOPs 的推导，以及 Attention $2 L S^2 d$ 临界长度 $s \approx 12d$
+- [ ] **[L2]** 清晰辨析 **MFU vs HFU** 口径差异，绝不被全层重算和 Padding 制造的高 HFU 迷惑
+- [ ] **[L3]** 能运用三维 Roofline（算力 / HBM 带宽 / NVLink & IB 通信带宽）界定 TP/PP/DP 的物理通信掩盖边界
+- [ ] **[L3]** 掌握 Williams et al. (2009) 的多层天花板诊断法，能针对“远低于斜坡/屋顶”与“贴近斜坡/屋顶”开出精确优化处方
+- [ ] **[L3]** 能在单卡实测绘制经验 Roofline 图并配合 PyTorch `FlopCounterMode` + `ncu --set roofline` 完成公式与硬件计数器对账
 
 ## 6. 单卡动手 Lab
 > **TDD Kata 快速入口**：先在 `./labs/exercise.py` 完成 Roofline 拐点与瓶颈分类器，再运行 `python scripts/run-labs.py --node roofline-arithmetic`（`--mode bugs` 复现稀疏标称误诊与 Decode 治错病）。
@@ -370,6 +478,11 @@ if __name__ == "__main__":
 ### Lab 2：定量验证权重量化（FP16 vs INT8/FP8）对临界 Batch 的左移效应
 1. 在 `./labs/roofline_quant_sim.py` 中，分别测算或用公式画出同一张 GPU 上 **BF16（$b=2$）**、**W8A16（$b_w=1$）** 与 **W4A16（$b_w=0.5$）** 线性层在 $B \in [1, 512]$ 下的理论延时与吞吐曲线。
 2. 标出各自达到算力屋顶的临界 Batch Size $B^*$，并解释为什么当 $B > B^*$ 后，W4A16 反而可能因反量化指令开销而慢于原生 FP8/BF16。
+
+### Stretch Challenges（性能建模进阶挑战）
+1. **Challenge 1 · 复现 Williams et al. (2009) 多层天花板 Roofline 图**：扩展 `roofline_bench.py`，在同一双对数坐标系中同时绘制 FP32 标量屋顶 vs BF16 Tensor Core 屋顶，以及跨步访存斜坡 vs 合并满载斜坡，把 10 个算子实测点标注在对应天花板夹层中。
+2. **Challenge 2 · 编写逐层 LLM 延迟与 MFU 预测器**：读取任意 HuggingFace `config.json`（支持 GQA/SwiGLU/MoE），逐算子累加 $\sum_i \max(T_{\text{math},i}, T_{\text{mem},i})$ 预测 Prefill TTFT 与 Decode TPOT，并与单卡实测误差对账（目标误差 `< 15%`）。
+3. **Challenge 3 · 通信 Roofline 多卡 TP 拐点仿真器**：基于 $T = \max(\text{FLOPs}/\pi, \text{Bytes}_{\text{HBM}}/\beta_{\text{HBM}}, \text{Bytes}_{\text{comm}}/\beta_{\text{link}})$，计算 Llama-3-70B 在 `TP=2, 4, 8, 16`（机内 NVLink vs 跨机 IB）下隐藏 TP AllReduce 通信所需的最小 Batch Size $B_{\text{comm}}^*$。
 
 ## 7. 过关自检题（含折叠参考要点）
 
@@ -416,5 +529,43 @@ Roofline 曲线给出的是**理论上限**，工作点掉在斜坡下方很远�
 - **(b) Batch=1 Decode（Memory-bound）**：
   - 每步必须读完整套 BF16 权重：$7\times 10^9 \times 2\;\text{B} = 14\;\text{GB}$；
   - 耗时下界 $T_{\text{decode}} \ge \frac{14\;\text{GB}}{1600\;\text{GB/s}} = \mathbf{8.75\;\text{ms}}$（理论极限速度 $\approx 114\;\text{tokens/s}$）。
+
+</details>
+
+5. **【L2 · 架构交叉点】在 H100 SXM5（BF16 有效 840 TF、FP8 有效 1,680 TF、HBM 有效 2.85 TB/s）上部署 8B 模型，为什么当并发批大小 $B = 32$ 时 W4A16 比 FP8 快 2×，但当 $B = 256$ 时 FP8 反而比 W4A16 快 1.7×？请推导出精确交叉批大小 $B_{\text{cross}}$。**
+
+<details><summary>参考思路与精确推导</summary>
+
+- **低批 $B=32$（两者都在斜坡）**：耗时完全由权重读取字节决定，W4A16 权重（$0.5P$）只有 FP8（$1.0P$）的一半，因此 W4A16 快整整 **2×**！
+- **高批 $B=256$（W4A16 已撞 BF16 算力顶，FP8 仍在向 2× 屋顶爬坡）**：W4A16 反量化后走 BF16 Tensor Core，在 $B = \text{AI}^*_{\text{BF16}}/4 \approx 74$ 时就撞死在 `840 TF` 天花板上；而 FP8 屋顶高达 `1,680 TF`，带宽墙允许它一路免费吃到 $B \approx 295$！
+- **精确交叉点**：令 W4A16 屋顶耗时 $\frac{2PB}{\pi_{\text{BF16}}}$ 等于 FP8 斜坡耗时 $\frac{P}{\beta_{\text{HBM}}}$，解得 $B_{\text{cross}} = \frac{\pi_{\text{BF16}}}{2\beta_{\text{HBM}}} = \frac{840}{2 \times 2.85} \approx \mathbf{147.4}$！故 $B > 148$ 后 FP8 全面胜出。
+
+</details>
+
+6. **【L2/L3 · 通信 Roofline 与 GQA 算术强度】为什么 GQA（$n_q = 32, n_{\text{kv}} = 8$）除了把 KV Cache 显存压小 4 倍外，还能把 Decode Attention 算子的算术强度直接拉高 4 倍？如果进一步在 8×H100 上启用 TP=8，隐藏单层 AllReduce 通信需要多大 Batch？**
+
+<details><summary>参考思路与定量推导</summary>
+
+- **GQA 拉高 Decode Attention 算术强度**：每从 HBM 读取 1 组历史 KV 向量（$2 S d_h \cdot 2\text{B} = 4 S d_h$ 字节），片上同时复用于同组的 $g = n_q / n_{\text{kv}} = 4$ 个 Query 头做 $QK^T$ 和 $PV$ 乘加（共 $4 g S d_h$ FLOPs），因此 $\text{AI}_{\text{attn}} = \frac{4 g S d_h}{4 S d_h} = \mathbf{g = 4\;\text{FLOPs/Byte}}$（是 MHA 的 4 倍，而 DeepSeek MLA 矩阵吸收后等效 $g=128$）！
+- **TP=8 通信 Roofline 估算**：在 H100 NVLink（单向有效 ~400 GB/s，BF16 有效 840 TF）上，通信拐点 $\approx 840 / 0.4 = 2,100\text{ FLOPs/B}$。单个 MLP 层（$h=8192, d_{\text{ff}}=28672$）在 TP=8 下单卡算力 $6 B h d_{\text{ff}} / 8$，Ring AllReduce 通信量 $\approx 2 \cdot \frac{7}{8} \cdot 2 B h = 3.5 B h$ 字节，通信 AI $= \frac{6 d_{\text{ff}}}{8 \times 3.5} \approx \mathbf{6,144\text{ FLOPs/B}} > 2,100$（注意 $B$ 分子分母消去！只要矩阵维度够宽，大模型的 TP=8 通信在机内 NVLink 上天然容易掩盖；但一旦跨到 50 GB/s 的 InfiniBand，拐点飙至 `16,800 FLOPs/B`，6,144 < 16,800 立刻变成通信瓶颈！）。
+
+</details>
+
+7. **【L3 · Staff 级 3 轮连环压测追问】公司计划用 H100 集群同时支撑两类内部大模型服务：业务 A 是面向 IDE 用户的实时代码补全（单请求低延迟 TPOT < 15 ms，中低并发），业务 B 是离线批量合同审阅（高吞吐 32K 长输入，能接受 100 ms TPOT）。面试官连续三轮发难：**
+   - **Turn 1**：只用 Roofline 模型做第一性推演，你会分别给业务 A 和业务 B 选择什么量化格式（BF16 / W4A16 / FP8）和批调度策略？
+   - **Turn 2**：上线后监控发现业务 B 在 32K 上下文下 Attention 占比远高于团队按 $2P$ 估算的值，且 Prefill 吞吐比公式低了 35%——用本节的精确公式找出你遗漏的两项物理开销。
+   - **Turn 3**：如果明年硬件换代到 Blackwell B200（FP4 算力 9,000 TFLOPS、HBM3e 带宽 8 TB/s），硬件拐点 $\text{AI}^*$ 会变成多少？这对整个 LLM 推理架构（Batching、Speculative Decoding、MoE、PD 分离）意味着什么根本性冲击？
+
+<details><summary>参考思路与 Staff 级三轮连环应答框架</summary>
+
+- **Turn 1（Roofline 驱动的异构部署策略）**：
+  - **业务 A（低延迟实时补全，低并发 $B < 64$）**：深陷左侧 Memory-bound 斜坡，首选 **W4A16（Marlin）或 FP4 + EAGLE-3 投机解码 + CUDA Graph**——先将权重读取字节压至 1/4 直接斩断单步带宽下界，再用投机解码把 $B=1$ 扩成 $M=\gamma+1$ 免费吃满斜坡算力；
+  - **业务 B（32K 高吞吐离线审阅，$B \cdot S \gg 1000$）**：稳居右侧 Compute-bound 屋顶，**严禁使用 W4A16**（会撞 BF16 低屋顶反慢 2×！），必须选 **原生 FP8 (W8A8) + FP8 KV Cache + 大 Batch Continuous Batching / Chunked Prefill**，直接吃满翻倍的 FP8 Tensor Core 屋顶！
+- **Turn 2（32K 长上下文漏算的两大开销）**：
+  - ① **遗漏了二次方因果 Attention 项 $2 L S^2 d$**：当 $S = 32,768$、$d = 4096$ 时，$S$ 已逼近临界长度 $12 d = 49,152$，Attention FLOPs 占到线性层 $2PS$ 的 **`67%`**（占整网总 FLOPs 的 40%！），仅按 $2P$ 估算会严重低估 40% 计算量！
+  - ② **遗漏了逐算子叠加损失与长上下文 KV 带宽/Tile 折损**：此外真实有效屋顶受限于经验折扣（75%–85%）以及长序列下 Softmax/RoPE/KV 写入和显存碎片带来的额外延迟。
+- **Turn 3（Blackwell B200 时代 `AI* = 1,125 FLOPs/B` 的架构剧变）**：
+  - B200 在 FP4 下 $\text{AI}^* = 9000 / 8 = \mathbf{1,125\text{ FLOPs/Byte}}$（按 $b_w = 0.5\text{ B}$ 计算，临界批大小仍高达 $B_{\text{crit}} = 0.25 \times 1125 \approx \mathbf{281}$ 个并发 Token！）；
+  - **三大架构冲击**：① 内存墙被再一次急剧拉高，小 Batch 算力饥饿空前严重，**投机解码（MTP/EAGLE）与超大规模 Continuous Batching** 从可选项变成必选项；② **Prefill 与 Decode 的物理撕裂进一步扩大**，集群级 **PD 分离（Disaggregation）** 与 **EP/DP 大规模专家并行** 成为标配；③ 低比特（FP8/NVFP4）不仅压缩权重，更必须同步下沉到 **激活与 KV Cache**（全栈 W4A4 + FP8 KV）才能真正释放 9,000 TFLOPS 算力屋顶！
 
 </details>

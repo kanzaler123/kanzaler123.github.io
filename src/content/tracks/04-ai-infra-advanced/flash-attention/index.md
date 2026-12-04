@@ -47,6 +47,16 @@ print(f"标准全局: m={m_ref:.4f}, l={l_ref:.6f} | 分块在线: m={m:.4f}, l=
   2. **Online Softmax**：只维护运行最大值 $m$ 和分母 $l$，遇到新块更大值时用 $\alpha = e^{m_{\text{old}} - m_{\text{new}}}$ 无损重缩放；
   3. **反向重算（Recomputation）**：前向只存轻量标量 `LSE` 而不存 $N\times N$ 矩阵，反向在片上 SRAM 瞬时重算。
 
+### 0.4 初学者常见误区（Myth vs Reality）
+
+| 常见误区（Myth） | 工程真相（Reality） |
+| :--- | :--- |
+| **误区 1**：FlashAttention 像稀疏/线性注意力一样是一种“牺牲少许精度的近似算法”。 | **完全错误！** FlashAttention 是**数学上 100% 精确等价**（Exact Attention）的算法——仅因浮点加法顺序重排产生 $10^{-4}\text{–}10^{-3}$ 级 BF16/FP16 舍入差异，不存在任何数学近似。 |
+| **误区 2**：FlashAttention 提速 $2\times\text{–}4\times$ 是因为它把注意力计算复杂度从 $O(N^2)$ 降到了 $O(N)$。 | 它的计算量（FLOPs）**依然是 $O(N^2 d)$**，且反向传播因为重算 $QK^\top$ 甚至故意**多算了 ~25%–33% FLOPs**！它提速的唯一第一性原理是**消灭 $O(N^2)$ 级 HBM 读写**（IO-Aware），把算子从严重带宽受限解放为 Tensor Core 算力满载。 |
+| **误区 3**：FlashAttention-2 既然训练和 Prefill 都这么快，推理 Decode 阶段直接调用它就一定最优。 | Decode 每条请求只有 $N_q=1$ 个 Query，标准 FA-2 网格仅启动 $B \times H$ 个 Block；低并发长上下文（如 $B=1, H=32, N_{kv}=32768$）会让 H100 上 **76% 的 SM 彻底饿死**！推理 Decode 必须使用 **FlashDecoding（Split-K）** 或 **FlashInfer**（GQA 打包 + Plan-Run 负载均衡）。 |
+| **误区 4**：FlashAttention-2 既然前向把循环改成“外 $Q$ 内 $KV$”最优，那么反向传播肯定也应该用“外 $Q$ 内 $KV$”。 | **恰好相反！** 反向传播需要写回 $dQ, dK, dV$ 三个大张量；FA-2 反向反而改回 **“外 $K,V$ 内 $Q$”**，让重型的 $dK_j, dV_j$ 两个累加器常驻寄存器只写 1 次 HBM，避免跨 Block 频繁写竞争，仅对 $dQ_i$ 做原子累加或独立一趟无锁计算。 |
+| **误区 5**：在 Triton 中把软件流水深度 `num_stages` 调得越高（如 4 或 5），FlashAttention 一定越快。 | `num_stages` 每加 1 就要多占一份片上 Shared Memory 缓冲槽；超过 SM 容量上限会把活跃 Block 数（Occupancy）压低甚至导致寄存器/SMEM 溢出编译失败，最佳 `(BLOCK_M, BLOCK_N, num_warps, num_stages)` 必须随 `HEAD_DIM` 和芯片型号通过 `@triton.autotune` 实测确定。 |
+
 ## 1. 为什么必须解决它？（第一性原理与真实痛点）
 
 标准 Scaled Dot-Product Attention 的计算流为：
@@ -155,6 +165,74 @@ $$
 $$
 L = \log\!\left(\sum_{s=1}^{S_k} e^{L_s}\right), \qquad O = \sum_{s=1}^{S_k} e^{L_s - L}\, O_s
 $$
+
+### 2.5 端到端手算案例（Worked Numerical Walkthrough）
+
+让我们通过两笔硬核手算，把 **HBM IO 节省量**、**Online Softmax 逐位数值等价** 与 **FlashDecoding 并行救场** 彻底算透：
+
+#### 案例 A：H100 SXM 上 $B=4, H=32, N=8192, d=128$（BF16, Causal）单层前向账本
+- **基础张量体积**：单个 $Q/K/V/O$ 占 $4 \times 32 \times 8192 \times 128 \times 2\text{ B} = \mathbf{268.4\text{ MB}}$；
+- **标准 Attention（3-Kernel 落盘 HBM）**：
+  - 额外激活显存（实例化 $S$ 与 $P$）：$2 \times 4 \times 32 \times 8192^2 \times 2\text{ B} = \mathbf{34.36\text{ GB}}$（仅单层就吃掉半张 H100，直接打爆 24 GB RTX 4090！）；
+  - HBM 总读写流量（读 $Q,K$ 写 $S$ + 读 $S$ 写 $P$ + 读 $P,V$ 写 $O$）：$\approx 4 \times 17.18\text{ GB} + 1.07\text{ GB} = \mathbf{69.8\text{ GB}}$；按 H100 $3.35\text{ TB/s}$ 计算仅纯带宽墙就耗 **$20.8\text{ ms}$**！
+- **FlashAttention-2（$B_r=128, B_c=64$，外 $Q$ 内 $KV$，跳过上三角）**：
+  - 额外保存显存（仅保存 FP32 LogSumExp $L_i$）：$4 \times 32 \times 8192 \times 4\text{ B} = \mathbf{4.19\text{ MB}}$（显存暴降 **$8,192\times$**！）；
+  - HBM 总读写流量：每个 $Q_i$ 读 1 次、$O_i$ 写 1 次（$0.54\text{ GB}$）；共有 $T_r = 8192/128 = 64$ 个 $Q$ 块，因 Causal 跳过上三角平均每个 $Q_i$ 只扫一半 $K, V$（$32\times$ 重复读 $K,V$）：$32 \times 0.54\text{ GB} \approx 17.2\text{ GB}$；总 HBM 流量仅 **$17.7\text{ GB}$**（直降 **$4\times$**，HBM 仅耗 $5.3\text{ ms}$），而 Causal 总有效计算量 $2 B H N^2 d = 2.20\text{ TFLOPs}$ 在 H100 650 TFLOPS 有效算力下仅需 **$3.38\text{ ms}$**——算子从彻底被 HBM 卡死解放到逼近计算屋顶！
+
+#### 案例 B：两块 Online Softmax 逐位手工追踪（验证零误差）
+设某行 $Q_i K^\top / \sqrt{d}$ 切成两块 $S^{(1)} = [1.0, 2.0]$、$S^{(2)} = [0.5, 4.0]$，对应一维标量 $V^{(1)} = [10, 20]$、$V^{(2)} = [30, 40]$：
+1. **第 1 块到达**：
+   - $m^{(1)} = \max(1.0, 2.0) = \mathbf{2.0}$；
+   - $\tilde{P}^{(1)} = [e^{-1}, e^0] = [0.36788, 1.00000]$；
+   - $l^{(1)} = 1.36788$，$\tilde{O}^{(1)} = 0.36788 \times 10 + 1.0 \times 20 = \mathbf{23.67879}$。
+2. **第 2 块到达（出现新高值 $4.0 > 2.0$！）**：
+   - $m^{(2)} = \max(2.0, 4.0) = \mathbf{4.0}$；
+   - 修正系数 $\alpha = e^{2.0 - 4.0} = e^{-2} = \mathbf{0.135335} \le 1$（绝不溢出！）；
+   - $\tilde{P}^{(2)} = [e^{0.5-4.0}, e^{4.0-4.0}] = [e^{-3.5}, 1.0] = [0.030197, 1.00000]$；
+   - 修正并累加：$l^{(2)} = 0.135335 \times 1.36788 + 1.030197 = \mathbf{1.215320}$；
+   - $\tilde{O}^{(2)} = 0.135335 \times 23.67879 + (0.030197 \times 30 + 1.0 \times 40) = 3.20457 + 40.90592 = \mathbf{44.11049}$。
+3. **Epilogue 唯一一次归一化**：
+   - $O = 44.11049 / 1.215320 = \mathbf{36.29537}$，与全局精确 Softmax（$\sum e^{x-4} V / \sum e^{x-4} = \mathbf{36.29537}$）小数点后 5 位丝毫不差！
+
+### 2.6 注意力算子选型决策树与权衡矩阵
+
+```mermaid
+flowchart TD
+    START["注意力内核选型: 训练 vs 推理场景"] --> Q1{"当前处于 训练/长文本 Prefill 还是 自回归推理 Serving?"}
+    Q1 -->|"训练 / 稠密长 Prefill"| Q2{"硬件是否为 Hopper H100/H800 (SM90)?"}
+    Q2 -->|"是 (SM90)"| FA3["首选 FlashAttention-3<br/>Warp Specialization + Ping-Pong + FP8 Hadamard"]
+    Q2 -->|"否 (Ampere A100 / Ada 4090)"| Q3{"是否需要自定义块掩码 (文档 Packing / 滑动窗 / Soft-Cap)?"}
+    Q3 -->|"是"| FLEX["PyTorch FlexAttention / FA-2 varlen (cu_seqlens)<br/>零稠密掩码显存开销"]
+    Q3 -->|"否"| FA2["标准 FlashAttention-2 (cuDNN / PyTorch SDPA)<br/>50-73% 峰值算力"]
+    Q1 -->|"自回归推理 Serving (Paged KV + 变长 Batch)"| Q4{"上下文 >= 64K 且支持模型原生架构改造?"}
+    Q4 -->|"是 (原生稀疏长文本)"| NSA["探索 DeepSeek NSA (硬件对齐 GQA 选块稀疏)<br/>64K Decode 提速最高 11.6x"]
+    Q4 -->|"否 (通用生产推理引擎)"| FI["首选 FlashInfer (BSR 统一分页 + Cascade + GQA 打包)<br/>低并发自动 Split-K 消除 SM 饿死"]
+```
+
+| 注意力方案 | 额外显存 | 擅长场景 | 核心硬件协同技巧 | 典型局限 |
+| :--- | :---: | :--- | :--- | :--- |
+| **FlashAttention-2** | $O(N)$ | Ampere/Ada 训练 & Prefill | 外 $Q$ 内 $KV$、Split-Q、未归一化累加 | Hopper 利用率偏低；Decode 单 Token 饿死 SM |
+| **FlashAttention-3** | $O(N)$ | Hopper SM90 训练 & 长 Prefill | TMA+WGMMA 异步专用 Warp、Ping-Pong、FP8 Hadamard | 强绑定 SM90+ 硬件特性 |
+| **FlashDecoding** | $O(S_k)$ | 长上下文低并发 Decode | 沿 KV 维 Split-K 并行 + LogSumExp 二次归约 | 仅优化 Decode，不含树形前缀共享 |
+| **FlashInfer** | $O(1)$ 规划表 | vLLM/SGLang 生产混合 Serving | BSR 统一分页/变长、Plan-Run 均衡、Cascade 共享前缀 | 需 CPU 端每步轻量 `.plan()` |
+| **NSA (Native Sparse)** | 极低 | 64K–1M 原生稀疏预训练与推理 | 块压缩 + GQA 同组共享 64-Token 选块命中 Tensor Core | 需预训练阶段原生参与而非即插即用 |
+
+### 2.7 生产级排障实录（Production War Stories & Debugging Playbook）
+
+#### 事故一：长文档 Sequence Packing / Sliding Window 训练跑到第 400 步突然全网 `NaN`！
+- **现场症状**：在自研 Triton FlashAttention 里叠加了自定义文档掩码与滑动窗口，前 399 步 Loss 正常，第 400 步突然全模型梯度与权重瞬间炸成 `NaN`。
+- **排查根因**：某条边界样本的 Padding 行（或滑动窗口掩码边界行）出现了**整行所有 Key 都被置为 `-inf`** 的情况！于是 `m_ij = tl.max(qk, axis=1) = -inf`，下一行执行 `qk - m_ij` 触发 IEEE 754 未定义运算 `(-inf) - (-inf) = NaN`，紧接着 `exp2(NaN)` 污染整个输出张量并沿反向传播瞬间击穿所有层权重！
+- **根治方案**：① 在 Causal 模式下截断内循环上界 `hi = min((pid_m+1)*BM, N)` 确保有效行至少可见对角线自身；② 对可能存在全遮罩行的任意自定义掩码，掩码值改用有限极大负值（如 `-1e9`）或在 `exp2` 前加 `tl.where(m_ij == -float("inf"), 0.0, ...)` 防御，并在 Epilogue 对 `l_i == 0` 保护清零。
+
+#### 事故二：手写 Triton FlashAttention-2 精度完美对齐 SDPA，但吞吐居然比标准 PyTorch 还慢 2 倍！
+- **现场症状**：复现 Triton FA-2 后用 `allclose` 验完误差 `< 1e-3`，兴冲冲一测速：2048 长度耗时 `4.8 ms`，居然比没融合的朴素实现还慢！
+- **排查根因**：查两行代码直接破案——① `p = tl.math.exp2(...)` 产出的是 `float32`，调用第二次矩阵乘 `tl.dot(p, v)` 时**忘记了 `p.to(v.dtype)`**，导致 Triton 隐式把 `v` 升精度为 FP32 并降级走极慢的软件 FP32 乘法（彻底错失 Tensor Core，慢 $5\times\text{–}8\times$！）；② 没有拆掉对角线左侧块的无用掩码分支且 `num_stages` 写死为 `1` 毫无异步预取。
+- **根治方案**：强制 `tl.dot(p.to(v.dtype), v)`（同时传 `out_dtype=tl.float32` 保持累加精度），拆分“左侧全有效无分支循环 + 对角块带掩码分支”，并加 `@triton.autotune` 搜索 `(BLOCK_M, BLOCK_N, num_warps, num_stages)`，耗时瞬间从 `4.8 ms` 压到 `0.58 ms`（**8.3× 逆袭**）。
+
+#### 事故三：32K 长上下文单用户代码补全服务，换上 H100 后 Decode TPOT 竟高达 44 ms！
+- **现场症状**：业务方把 70B-FP8 模型搬上 H100 跑 32K 上下文单并发代码补全，按带宽估算读取 32K GQA KV + 权重顶多 12 ms，但线上 P50 TPOT 却卡在 44 ms 且 `nvidia-smi` 利用率惨不忍睹。
+- **排查根因**：`nsys` 抓包发现 Decode 阶段误调了未开启 Split-K 的普通 Attention Kernel！当 `B=1, H_kv=8` 时，Attention 内核只发射了极少量 Thread Block，**H100 的 132 个 SM 超过 80% 全程躺平**，靠寥寥几个 SM 串行硬扫 32K 历史 KV，有效 HBM 带宽不足标称值的 15%。
+- **根治方案**：切换推理引擎 Attention 后端至 **FlashInfer**（或开启 FlashDecoding Split-K 并行），自动把 32K KV 切成 64 段填满 132 个 SM 并做 GQA Head 打包走 Tensor Core，Decode Attention 内核耗时直接暴跌 $10\times$，整步 TPOT 立刻回落至 `13.5 ms`！
 
 ## 3. 工程实战与最小可运行代码
 
@@ -288,6 +366,25 @@ if __name__ == "__main__":
     out_ref = F.scaled_dot_product_attention(Q, K, V, is_causal=True)
     print(f"Max abs diff vs PyTorch SDPA: {(out_triton - out_ref).abs().max().item():.5f}")
 ```
+
+**预期定量输出对照表（单卡 RTX 4090 / `B=2, H=16, D=64`, FP16 Causal Attention）**：
+
+| 序列长度 `N` | 朴素 PyTorch 峰值显存 | Triton FA-2 峰值显存 | 朴素 PyTorch 耗时 | 本文 Triton FA-2 耗时 | 官方 SDPA (FA-2) 耗时 | 关键现象解读 |
+| :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **512** | ~42 MB | ~14 MB | ~0.28 ms | ~0.16 ms | ~0.11 ms | 短序列下 $O(N^2)$ 尚未引爆，核启动开销占比略高 |
+| **2048** | ~560 MB | ~46 MB (**12× 省**) | ~3.40 ms | ~0.95 ms (**3.6×**) | ~0.68 ms | 中等长度起显著超越朴素实现 |
+| **4096** | ~2.18 GB | ~90 MB (**24× 省**) | ~13.8 ms | ~3.35 ms (**4.1×**) | ~2.45 ms | 显存呈完美线性 $O(N)$ 增长，朴素实现呈平方起飞 |
+| **8192** | **~8.65 GB** (大 B 直接 OOM) | **~178 MB** (**49× 省**) | ~58.2 ms | **~12.8 ms** (**4.5×**) | ~9.40 ms | 拆分无分支左块 + `@triton.autotune` 后可逼近 SDPA 85%+ |
+
+**注意力内核研发上线前 8 项工程检查清单**：
+1. 对 `m_i, l_i, acc` 与 `exp2` 严格保持 `float32` 累加，但喂给第二个 `tl.dot(p.to(v.dtype), v)` 前必须转回 FP16/BF16 以命中 Tensor Core；
+2. 针对 Causal Attention 把内循环拆分为“对角左侧全有效无掩码块”与“对角块带掩码”，省掉近一半逐元素比较指令；
+3. 显式处理全遮罩行（Padding/Sliding Window/Doc Mask），严防 `(-inf) - (-inf) = NaN` 静默毒化整网；
+4. 用 `sm_scale * log2(e)` 替代自然指数 `exp` 调用 GPU 硬件原生高速 `exp2` 指令；
+5. 对非 64/128 整除的任意序列长度（如 `N=250, 1003`）执行边界 Mask 校验，确保绝不把越界垃圾值混入 `rowmax`/`rowsum`；
+6. 反向实现严格检查 $D_i = \operatorname{rowsum}(dO_i \odot O_i)$ 预计算与外 $K,V$ 内 $Q$ 循环方向，并用 FP64/FP32 `gradcheck` 对齐 `dQ, dK, dV`；
+7. 推理服务按场景拆分后端：Prefill 吃满 FA-2/FA-3，Decode 与 Paged/共享前缀切至 FlashInfer / Split-K 防止低并发 SM 饿死；
+8. 结合 `@triton.autotune` 为目标芯片（SM80/SM89/SM90）与 `HEAD_DIM=64/128` 实测锁定最优 `(BLOCK_M, BLOCK_N, num_warps, num_stages)`。
 
 ## 4. 融通精讲：开源书 × 公开课 × 标杆源码 × 论文合流
 
@@ -434,16 +531,27 @@ if __name__ == "__main__":
 
 
 ## 5. 知识掌握清单
-- [ ] 能定量计算标准 Attention 在长序列下中间矩阵 $S, P$ 造成的 $O(N^2)$ 显存与 HBM IO 爆炸
-- [ ] 能不查资料独立写出 Online Softmax 的 $m_i^{(j)}, \tilde{P}_{i,j}, l_i^{(j)}, \tilde{O}_i^{(j)}$ 递推式并完成数学归纳证明
-- [ ] 能清晰对比 FlashAttention-1 与 FlashAttention-2 的 4 项核心改进（循环顺序、非矩阵乘削减、序列并行、Split-Q）
-- [ ] 理解反向传播为何只存 $O(N)$ 的 LogSumExp $L_i$ 重算 $S, P$ 反而能提速 $2\times \sim 4\times$
-- [ ] 能独立用 Triton 写出支持 Causal Mask 且数值对齐 PyTorch SDPA 的 FlashAttention-2 Forward 内核
-- [ ] 理解 FlashAttention-3 的 Warp Specialization（TMA + WGMMA）与 Ping-Pong 流水线重叠原理
-- [ ] 能讲清 Decode 阶段为何传统 FlashAttention 会饿死大量 SM，并写出 FlashDecoding Split-K 合并公式
+- [ ] `[L1]` 能定量计算标准 Attention 在长序列下中间矩阵 $S, P$ 造成的 $O(N^2)$ 显存与 HBM IO 爆炸
+- [ ] `[L1]` 能解释 FlashAttention 为何属于 100% 精确注意力，且反向重算多花 FLOPs 却能提速 $2\times\text{–}4\times$
+- [ ] `[L1]` 能不查资料独立写出 Online Softmax 的 $m_i^{(j)}, \tilde{P}_{i,j}, l_i^{(j)}, \tilde{O}_i^{(j)}$ 递推式并完成数学归纳证明
+- [ ] `[L2]` 能清晰对比 FlashAttention-1 与 FlashAttention-2 的 4 项核心改进（循环顺序、非矩阵乘削减、序列并行、Split-Q）
+- [ ] `[L2]` 能独立用 Triton 写出支持 Causal Mask 且数值对齐 PyTorch SDPA 的 FlashAttention-2 Forward 内核，规避全遮罩行 `NaN` 与 FP32 降级陷阱
+- [ ] `[L2]` 能推导 FlashAttention-2 Backward 的 $D_i = \operatorname{rowsum}(dO_i \odot O_i)$ 解耦公式，并解释为何反向改为“外 $K,V$ 内 $Q$”
+- [ ] `[L2]` 能讲清 Decode 阶段为何传统 FlashAttention 会饿死大量 SM，并写出 FlashDecoding Split-K 合并公式
+- [ ] `[L3]` 深入理解 FlashAttention-3 的 Hopper Warp Specialization（TMA + WGMMA）、Ping-Pong 掩盖 SFU 瓶颈及 Hadamard FP8 降误差原理
+- [ ] `[L3]` 能讲清 FlashInfer 的 BSR 统一分页表示、Plan-Run 负载均衡、GQA 打包走 Tensor Core 与 Cascade Attention 分层合并机制
+- [ ] `[L3]` 理解 DeepSeek NSA 如何通过“块压缩 + GQA 组共享连续块选择 + 滑窗”打破稀疏注意力难吃满 Tensor Core 的魔咒
 
 ## 6. 单卡适配动手 Lab
 > **TDD Kata 快速入口**：先在 `./labs/exercise.py` 实现外 Q 内 KV 的分块 FlashAttention-2 Forward 与 Online Softmax，再运行 `python scripts/run-labs.py --node flash-attention`（`--mode bugs` 复现漏乘 `alpha` 与 FP16 `NaN` 爆炸）。
+
+### Kata 输入/输出验证契约
+
+| 核心验收能力 | 输入契约 | 必须满足的关键不变量 |
+| :--- | :--- | :--- |
+| **外 Q 内 KV 分块 Online Softmax** | 任意尺寸（含非整除 `N`）的 $Q, K, V$ + `Br, Bc, causal` | 全程不构造完整 $N\times N$ 矩阵，修正系数 $\alpha \le 1$ 永不溢出，输出与标准 SDPA 误差 $< 10^{-5}$ |
+| **LogSumExp $L_i$ 输出契约** | 同上 | 精确返回 $L_i = m_i + \log l_i$，可供反向片上重算 $P_{i,j} = \exp(S_{i,j} - L_i)$ 与 FlashDecoding 跨块合并 |
+| **故障注入对照（`--mode bugs`）** | 漏乘修正系数 $\alpha$ / 未防全遮罩行 `-inf - (-inf)` | 清晰复现数值严重偏移与 `NaN` 毒化，确立防御护栏 |
 
 ### Lab 1：Online Softmax 与 FlashDecoding Split-K 精确对齐（`./labs/lab1_online_softmax_verify.py`）
 1. **实验步骤**：先跑通第 3 节的纯 PyTorch 分块 Online Softmax 验证器（测试 `causal=True/False` 及非整除序列长度如 `N=250`）；接着模拟 Decode 阶段（$N_q = 1, N_{kv} = 4096$），手动把 KV 切成 $S_k = 8$ 段独立算出 $(O_s, L_s)$，再用合并公式 $L = \log\sum e^{L_s},\; O = \sum e^{L_s - L} O_s$ 汇总并与标准 Attention 比对。
@@ -457,9 +565,15 @@ if __name__ == "__main__":
    - 速度上 Triton FA-2 相比朴素实现应快 **$2\times \sim 5\times$**，达到官方 PyTorch SDPA 的 **60%–85%**（加上 `@triton.autotune` 搜索 `BLOCK_M/N, num_warps, num_stages` 后还能进一步逼近）。
 3. **常见踩坑点**：① **把 `tl.dot(p, v)` 直接用 FP32 算**：`p` 是 `exp2` 出来的 `float32`，若不先 `.to(v.dtype)` 转回 `float16/bfloat16`，Triton 会报错或回退到极慢的 FP32 软件矩阵乘，吞吐暴跌 $5\times$；② 对角块以外的全有效块其实无需每步都做 `tl.where` Mask 比较，把循环拆成「对角线左侧完全无遮罩块 + 仅对角块做 Causal Mask」还能再提速 15%–25%！
 
+### 进阶挑战（Stretch Challenges）
+
+- **`[S1]` 无分支快路径 + Autotune 逼近官方 SDPA**：改造第 3 节 Triton FA-2，将内循环拆成 `range(0, pid_m * BLOCK_M, BLOCK_N)`（零 Mask 比较）与对角块，并套上 `@triton.autotune`，把 `N=4096/8192` 的吞吐推到官方 PyTorch SDPA 的 85%–95%。
+- **`[S2]` 补齐 CS336 级 FlashAttention-2 Backward**：依据 4.1 节 5 步重计算公式，实现前向保存 `L` + 预计算 `D_i = rowsum(dO * O)` + 外 `K,V` 内 `Q` 的反向内核，并用 `torch.autograd.Function` 接入 PyTorch 通过 `dQ, dK, dV` 数值对齐测试（`< 1e-3`）。
+- **`[S3]` 复现 FA-3 Hadamard Incoherent FP8 降误差**：在本地构造含 1% 强离群通道（幅值 $15\times$）的 $Q, K \in \mathbb{R}^{512 \times 128}$，对比“直接 FP8 E4M3 量化”与“乘以归一化随机符号 Walsh-Hadamard 正交矩阵 $H$ 后再 FP8 量化”的 Attention 输出均方误差，亲测误差下降 $2\times\text{–}3\times$。
+
 ## 7. 过关自检题（含折叠参考要点）
 
-1. **请现场默写 FlashAttention-2（未归一化累加版）Online Softmax 更新 $m_i^{(j)}, l_i^{(j)}, \tilde{O}_i^{(j)}$ 的递推公式，并说明为什么修正系数 $e^{m_i^{(j-1)} - m_i^{(j)}}$ 绝不会发生数值上溢。**
+1. **`[L1]` 请现场默写 FlashAttention-2（未归一化累加版）Online Softmax 更新 $m_i^{(j)}, l_i^{(j)}, \tilde{O}_i^{(j)}$ 的递推公式，并说明为什么修正系数 $e^{m_i^{(j-1)} - m_i^{(j)}}$ 绝不会发生数值上溢。**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -478,7 +592,7 @@ if __name__ == "__main__":
 
 </details>
 
-2. **为什么 FlashAttention 反向传播故意多算了一遍 $QK^\top$ 重计算，总训练耗时反而比把 $P$ 存进 HBM 的标准实现快 $2\times \sim 4\times$？**
+2. **`[L1]` 为什么 FlashAttention 反向传播故意多算了一遍 $QK^\top$ 重计算，总训练耗时反而比把 $P$ 存进 HBM 的标准实现快 $2\times \sim 4\times$？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -488,7 +602,7 @@ if __name__ == "__main__":
 
 </details>
 
-3. **FlashAttention-2 把内外循环从“外 KV 内 Q”改成“外 Q 内 KV”后，具体省掉了什么代价？又怎样配合提升了并行度？**
+3. **`[L2]` FlashAttention-2 把内外循环从“外 KV 内 Q”改成“外 Q 内 KV”后，具体省掉了什么代价？又怎样配合提升了并行度？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -497,11 +611,65 @@ if __name__ == "__main__":
 
 </details>
 
-4. **推理 Decode 阶段（Query 长度 $N_q = 1$，历史 KV 长度 $N_{kv} = 32768$，Batch $= 1$，32 Heads）为什么标准 FlashAttention-2 在 H100 上利用率极低？FlashDecoding 怎么打破这个瓶颈？**
+4. **`[L2]` 推理 Decode 阶段（Query 长度 $N_q = 1$，历史 KV 长度 $N_{kv} = 32768$，Batch $= 1$，32 Heads）为什么标准 FlashAttention-2 在 H100 上利用率极低？FlashDecoding 怎么打破这个瓶颈？**
 
 <details><summary>参考思路与定量要点</summary>
 
 - 当 $N_q = 1$ 时，`cdiv(1, B_r) = 1`，FA-2 的网格总数仅有 $1 \times B \times H = 32$ 个 Thread Block。H100 拥有 132 个 SM，这意味着超过 **75% 的 SM 彻底闲置**，且单个 Block 串行扫完 32K KV 无法打满 HBM3 的 3.35 TB/s 并发带宽！
 - **FlashDecoding** 引入 **Split-K 并行**：将 $N_{kv}$ 沿序列维均匀切成 $S_k$ 份（如 64 份），发射 $B \times H \times S_k = 2048$ 个 Block 并行扫描各自 KV 片段，各自算出局部输出 $O_s$ 与局部 LogSumExp $L_s$ 写入临时缓冲；再由第 2 个轻量归约 Kernel 按 $L = \log\sum_s e^{L_s}$、$O = \sum_s e^{L_s - L} O_s$ 无损合并，瞬间把 HBM 带宽利用率推近硬件极限。
+
+</details>
+
+5. **`[L2]` 推导 FlashAttention-2 Backward 中标量行点积 $D_i = \operatorname{rowsum}(dO_i \odot O_i)$ 的由来，并解释为什么 Backward 反而把循环方向反转为“外 $K,V$ 内 $Q$”？**
+
+<details><summary>参考思路与定量要点</summary>
+
+- **Softmax 雅可比解耦**：由链式法则，$dP_{i,j} = dO_i V_j^\top$，而 Softmax 反向梯度为 $dS_{i,j} = P_{i,j} \odot \left(dP_{i,j} - \sum_k P_{i,k} dP_{i,k}\right)$。把 $dP_{i,k} = dO_i V_k^\top$ 代入求和项：
+
+  $$
+  \sum_k P_{i,k} (dO_i V_k^\top) = \operatorname{rowsum}\!\left(dO_i \odot \sum_k P_{i,k} V_k\right) = \operatorname{rowsum}(dO_i \odot O_i) = D_i
+  $$
+
+  由于 $D_i$ 仅依赖前向输出 $O_i$ 和上游梯度 $dO_i$（彻底不依赖 $P_{i,j}$！），可在主反向核之前用单趟极速内存内核预算完成，从而在分块内循环中直接一行算出 $dS_{i,j} = P_{i,j} \odot (dP_{i,j} - D_i)$！
+- **为何反向改回外 $K,V$ 内 $Q$**：反向需要写出 $dQ, dK, dV$ 三个梯度。外循环固定一块 $K_j, V_j$，就能让 **$dK_j$ 和 $dV_j$ 两个重型累加器全程留在高速寄存器中只写 1 次 HBM**（避免了每步反复原子写两个张量）；唯一跨块共享的 $dQ_i$ 只需单次 `atomicAdd` 或额外缓冲归约，总体 HBM 写流量与同步竞争最小。
+
+</details>
+
+6. **`[L3]` FlashAttention-3 在 Hopper H100 上为何能从 FA-2 的 ~35% 算力暴涨到 75%–85%（740+ TFLOPS BF16 / 1.2 PFLOPS FP8）？请从异步微架构与低精度数学两方面拆解。**
+
+<details><summary>参考思路与定量要点</summary>
+
+- **微架构级双层重叠**：
+  1. **Warp Specialization + TMA**：专设 1 个低寄存器 Producer WarpGroup（用 `setmaxnreg.dec` 让出寄存器给 Consumer）驱动 TMA 引擎异步搬运 $K_j, V_j$ 到环形 SMEM，彻底消除搬数停顿；
+  2. **跨 WarpGroup Ping-Pong 掩盖 SFU 瓶颈**：H100 的 Tensor Core BF16 算力是专门算指数 `MUFU.EX2` 的 SFU（Special Function Unit）的约 $16\times$；FA-3 通过 `NamedBarrier` 让两个 Consumer WG 错拍交替——WG1 占满 Tensor Core 跑 WGMMA 时，WG2 恰好在 SFU 算 Softmax 指数，同步隐藏了原本赤裸暴露的 Softmax 延迟！
+- **FP8 精度突破（Incoherent Processing）**：直接 FP8 量化会被注意力离群通道击穿；FA-3 在量化前对 $Q, K$ 同乘随机符号归一化 Walsh-Hadamard 正交矩阵 $H$（满足 $HH^\top = I$，保持 $Q' K'^\top = Q K^\top$ 严格不变），将离群值能量均摊到全部维度，再配块级缩放，使 FP8 量化 MSE 直降 **$2.6\times$**。
+
+</details>
+
+7. **`[Staff]` 架构设计三连追问：你要为一个运行 Llama-3-70B（GQA-8，64 Query Heads 共享 8 KV Heads，$d=128$）的 128K 多轮代码 Agent 推理引擎设计核心 Attention 调度与内核方案——典型场景是 16 个并发 Agent 共享同一个 16K 代码仓库前缀（Prompt Prefix），各自带有 2K 私有对话上下文。请回答三连追问：**
+   - **追问 A（Decode 算术强度与 GQA Tensor Core 打包）**：在 $B=16$ 并发 Decode 时，如果按传统 MHA 逐 Head 写 CUDA Core GEMV，算术强度是多少？利用 GQA-8 的组共享结构，如何把 1 次 KV 读取变废为宝直接喂进 Tensor Core？
+   - **追问 B（Cascade Attention 共享前缀定量省流量）**：如果不做共享前缀合并，16 个请求在 Decode 单步读这 16K 共享仓库 KV 会造成多少倍冗余 HBM 读取？画出 **两级 Cascade Attention** 的计算与 LogSumExp 合并公式，算清 HBM 读取量精确省了多少！
+   - **追问 C（128K 长尾单请求与短请求混批均衡）**：当这 16 个并发里混进 1 条 120K 历史上下文的长请求和 15 条 2K 短请求时，为什么朴素按 `(B, H)` 分配 Block 会导致严重拖尾？如何用类似 FlashInfer 的 Plan-Run 机制在运行期消除长尾气泡？
+
+<details><summary>Staff 级三连参考架构要点</summary>
+
+- **追问 A（GQA-8 打包进 Tensor Core）**：
+  - 传统逐 Head Decode 读取 1 个 BF16 KV 向量仅服务 1 个 Query（2 FLOPs / 2 B = **1.0 FLOP/B**，彻底落入 Memory-bound GEMV，只能走慢速 CUDA Core）；
+  - GQA-8 下，同一组的 **8 个 Query Head 共享完全相同的 1 个 KV Head**！把这 8 个 Query 向量与共享同一物理 KV 块的并发请求拼成 $(8 \times B_{\text{shared}}) \times d$ 的微矩阵（当 $B_{\text{shared}}=16$ 时直接凑齐 $128 \times 128$ 满尺寸矩阵），**1 次从 HBM 加载 KV 块即可直接喂给 Tensor Core `mma/wgmma` 完成 8–128 路乘加**，算术强度暴涨 $8\times\text{–}128\times$！
+- **追问 B（Cascade Attention 两级分层合并）**：
+  - 朴素 PagedAttention 中，即使 16 个请求的页表指向同一份物理 16K 共享 KV Block，每个请求的 Attention Kernel 仍会**各自从 HBM 重读一遍这 16K KV**，导致共有前缀被重复读取 $16\times$！
+  - **Cascade Attention 解法**：将每个请求的上下文拆为“共享前缀层（16K）”与“私有后缀层（2K）”两级：
+    1. **共享层**：将 16 个请求的 Query 聚合成一个 Batch 矩阵 $Q_{\text{batch}} \in \mathbb{R}^{16 \times d}$，**仅从 HBM 读 1 遍 16K 共享 KV**（转成高算术强度矩阵乘！），产出各自的局部结果 $(O_{\text{shared}}^{(i)}, L_{\text{shared}}^{(i)})$；
+    2. **私有层**：各自独立扫描 2K 私有后缀产出 $(O_{\text{priv}}^{(i)}, L_{\text{priv}}^{(i)})$；
+    3. **无损合并**（完全同源于 Online Softmax / FlashDecoding）：
+
+       $$
+       L^{(i)} = \log\!\left(e^{L_{\text{shared}}^{(i)}} + e^{L_{\text{priv}}^{(i)}}\right), \qquad O^{(i)} = e^{L_{\text{shared}}^{(i)} - L^{(i)}} O_{\text{shared}}^{(i)} + e^{L_{\text{priv}}^{(i)} - L^{(i)}} O_{\text{priv}}^{(i)}
+       $$
+
+  - **HBM 读取账本**：朴素方案总读 $16 \times (16\text{K} + 2\text{K}) = 288\text{K}$ Token KV；Cascade 方案总读 $1 \times 16\text{K} + 16 \times 2\text{K} = \mathbf{48\text{K}}$ Token KV——**立砍 83.3%（$6\times$）的 HBM 流量**！
+- **追问 C（Plan-Run 负载均衡消除 120K 长尾）**：
+  - 朴素按请求分配 CTA 时，15 条 2K 请求的 Block 几微秒就算完释放 SM，整个 GPU 被被迫空等那 1 条 120K 请求的少数 Block 串行扫完剩余 118K KV（掉队拖尾 $60\times$）；
+  - **Plan-Run 均衡调度**：在每步 Forward 开始前由 CPU 执行 1 次微秒级 `.plan()`（跨 80 层复用！），按总 KV 预算将所有请求打碎为等工作量的 KV 切片任务队列（例如那条 120K 请求自动被 Split-K 拆成 60 个 2K 任务块，与 15 条 2K 短请求拼成 75 个均等 CTA），均匀铺满全卡所有 SM，并在最后由统一轻量 Merge Kernel 归约 120K 请求的 60 个分片，彻底消灭长尾气泡！
 
 </details>

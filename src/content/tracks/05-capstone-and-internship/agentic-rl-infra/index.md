@@ -40,6 +40,15 @@ print("移位对齐 shift_mask (预测下一词):", raw_mask[1:])
 
 > 接下来进入 `§1` 与 `§2`，你将深入拆解 GRPO 裁剪损失、Schulman 非负 KL 估计器、`verl` 3D-HybridEngine 与 `AReaL` 全异步解耦架构。
 
+### 0.4 初学者高频误区 vs 真实系统（Myth vs Reality）
+
+| 常见直觉误区（Myth） | 真实生产系统物理现实（Reality） | 工程后果与反制铁律 |
+| :--- | :--- | :--- |
+| **误区 1**：“GRPO 省掉了 Critic 和 Reward Model，所以 RL 训练主要时间都花在 GPU 反向传播上。” | 恰恰相反！在多轮 Coding/Search Agentic RL 中，**Rollout 自回归解码 + 沙箱单测 I/O 吃掉 70%–85% 的墙钟时间**，真正 FSDP/Megatron 反向传播只占 15%–25%；且 10% 的慢轨迹会把 90% 的 GPU 卡死在同步屏障上。 | 优化重心必须先打 Rollout 与沙箱：启用 **SGLang/vLLM FP8 Rollout + Prefix Sharing**、**Warm Sandbox Pool + 令牌桶背压**，大集群切换 **AReaL / prime-rl 异步解耦或 Oversampling 早停**。 |
+| **误区 2**：“把多轮对话拼成完整字符串再 `tokenizer.encode()` 送进训练器，跟直接保存 Rollout Token ID 没区别。” | 这会触发致命的 **Retokenization Drift（重分词漂移）**！BPE 合并边界对上下文敏感，重新编码后的 `token_ids` 经常在特殊标记或引号处与推理期产生偏差，导致重要性比值 $\rho_t = \pi_\theta/\pi_{\text{old}}$ 失真、梯度爆炸。 | 严格贯彻 **TITO（Token-In-Token-Out）契约**（`SkyRL` / `slime` 标配）：推理侧原样落盘采样得到的 `token_ids` 与 `rollout_logprobs`，仅对新到达的 Observation 单独编码拼接并置 `loss_mask = 0`。 |
+| **误区 3**：“只要 Rollout 和 Trainer 加载同一份权重（$\Delta v = 0$），两者算出来的 `log_prob` 就完全相等。” | 由于推理引擎（vLLM/SGLang 使用 FP8/FlashInfer/PagedAttention）与训练引擎（FSDP2 使用 BF16/FlashAttention）底层 CUDA 核累加顺序与精度不同，哪怕权重同版，长轨迹上 `log_prob` 仍存在微小数值漂移，在多步 PPO/GRPO 里会被指数放大为策略崩塌！ | 必须在训练损失中接入 **Token 级重要性采样修正（TIS / MIS）**：用推理期真实 `rollout_logprobs` 作为行为策略分母并对异常比值截断或掩码（`prime-rl` 核心稳定性技巧）。 |
+| **误区 4**：“做 Next-Token Loss 对齐时，直接拿与 `input_ids` 等长的 `loss_mask` 去乘就行，差 1 位无伤大雅。” | 差 1 位（Off-by-one）是灾难性的：`logits[:, t]` 预测的是 `input_ids[:, t+1]`，因此掩码必须是 `shift_mask = loss_mask[:, 1:]`。若未左移，Observation 第一个标签（如 `<tool_response>`）会被当作策略动作强行拟合，模型立刻学会**自己伪造工具输出**！ | 任何多轮轨迹打包器必须内置单元测试，逐位打印 `(input_ids[t], target=input_ids[t+1], shift_mask[t])` 并强断言所有 Observation 与 Prompt 目标位恒为 `0`。 |
+
 ## 1. 为什么必须解决它？（第一性原理与真实痛点）
 
 与传统单轮 RLHF 不同，多轮 Agentic RL 的核心系统瓶颈不在反向传播，而在**异构阶段耦合与长尾 Rollout**：
@@ -116,6 +125,90 @@ flowchart LR
 | `Padding Tokens` | Batch 右填充对齐区 | `0` | 无效占位符 |
 
 **漏掩码 Observation 的灾难后果**：正向奖励轨迹里的报错文本和工具输出会被强化（模型学会在回答里伪造 `<tool_response>` 幻觉），负向奖励轨迹里正确的环境输出会被惩罚，KL 散度迅速发散！
+
+### 2.5 手算演练（Worked Numerical Walkthrough）：PPO vs GRPO 显存账、Straggler 气泡与 `shift_mask` 逐位追踪
+
+用三笔真实物理账彻底看懂 Agentic RL 的显存、吞吐与梯度对齐边界：
+
+#### 1) 32B 模型 PPO vs GRPO 静态显存账本（BF16 混合精度 AdamW）
+
+对 $\Psi = 32\text{B}$ 稠密模型，每份可训练全参模型需 $16\Psi = 512\text{ GB}$（2B 权重 + 2B 梯度 + 12B FP32 优化器状态），每份冻结推理权重需 $2\Psi = 64\text{ GB}$：
+
+| RL 算法 | 常驻大模型组件构成 | 静态显存公式 | 32B 总静态显存 | 8×H100 (640 GB) 处境 |
+| :--- | :--- | :---: | :---: | :--- |
+| **经典 PPO** | Actor(可训) + Critic(可训) + Ref(冻结) + RM(冻结) | $16\Psi + 16\Psi + 2\Psi + 2\Psi = \mathbf{36\Psi}$ | **1,152 GB** | 单机 8 卡直接 OOM，至少需要 24–32 张 H100 才留得出激活与 KV 空间 |
+| **GRPO (规则/沙箱 Verifier)** | Actor(可训) + Ref(冻结，可 CPU Offload 或 LoRA 共享) | $16\Psi + 2\Psi = \mathbf{18\Psi}$（Offload 后仅 **$16\Psi$**） | **512–576 GB** | **显存直降 50%–55%**！配合 `verl` 3D-HybridEngine 卸载优化器给 Rollout，8–16 卡即可流畅跑通 |
+
+- **隐形新峰值警告**：Critic 消失后，若对 32B（词表 $|V|=152\text{K}$）计算长序列 $S=8{,}192$、微批 $B=2$ 的 FP32 Logits 张量，仅单个张量即占 $2 \times 8192 \times 152{,}064 \times 4\text{ B} \approx \mathbf{9.97\text{ GB/卡}}$！因此生产框架必须启用 **Chunked Cross-Entropy / Liger-Kernel** 分块融合求 `log_prob`，避免实例化完整 `[B, S, V]` FP32 巨型张量。
+
+#### 2) 同步 RL 长尾 Straggler 气泡率手算
+
+假设单步需收集 $N = 64$ 条并发轨迹，耗时服从典型 Coding Agent 双峰分布：**90%（58 条）平均 3 秒完成，10%（6 条）触发大仓编译或死循环耗时 30 秒**，且随后的 Trainer 反向传播耗时固定为 $T_{\text{train}} = 6\text{ s}$：
+- **所有轨迹的有效总工作时间**：$58 \times 3 + 6 \times 30 = 174 + 180 = \mathbf{354\text{ 槽·秒}}$；
+- **纯同步共卡（Colocated）**：全组 64 槽必须死等最慢那条 30 秒结束，Rollout 阶段总占槽时间 $= 64 \times 30 = \mathbf{1{,}920\text{ 槽·秒}}$！
+  - Rollout 有效利用率仅 $354 / 1920 = \mathbf{18.4\%}$，**气泡浪费率高达 81.6%**！
+  - 单步总墙钟 $= 30 + 6 = \mathbf{36\text{ s}}$，系统吞吐 $= 64 / 36 = \mathbf{1.78\text{ traj/s}}$。
+- **改用 Oversampling（并发发 80 条、收齐最快 64 条即早停）+ 软超时 8 秒**：
+  - 80 条里预期有 72 条属于 3 秒短轨迹，最快 64 条在 $\approx \mathbf{4.5\text{ s}}$ 内即收齐，剩余慢轨迹转入 Partial Rollout 跨步续跑不丢弃进度！
+  - 单步总墙钟降至 $4.5 + 6 = \mathbf{10.5\text{ s}}$，系统吞吐跃升至 $64 / 10.5 = \mathbf{6.10\text{ traj/s}}$（**实打实提速 $3.4\times$**，与 AReaL 论文 2.77× 实测区间高度吻合）。
+
+#### 3) 多轮序列 `shift_mask` 零错位逐位置追踪表
+
+以 7 个 Token 的玩具轨迹 `tokens = [<bos>, Q:, CALL, 3+4, OBS:, 7, ANS:7]` 为例，对应角色掩码 `raw_mask = [0, 0, 1, 1, 0, 0, 1]`：
+
+| 预测步索引 $t$ | 输入给 `model(ids[:, :-1])` 的当前词 | 监督目标 `ids[:, 1:]`（被预测的下一词） | 正确 `shift_mask = raw_mask[1:]` | 若误用 `raw_mask[:-1]` 的灾难后果 |
+| :---: | :--- | :--- | :---: | :--- |
+| `0` | `<bos>` | `Q:`（Prompt） | `0` | `0` |
+| `1` | `Q:` | `CALL`（Assistant 首词） | **`1`**（训练模型在读完问题后发起调用） | 错置 `0`：**漏训工具调用触发决策！** |
+| `2` | `CALL` | `3+4`（Assistant） | `1` | `1` |
+| `3` | `3+4` | `OBS:`（Observation 起始！） | **`0`**（严禁拟合环境返回头！） | 错置 `1`：**教会模型自己伪造 `OBS:` 幻觉！** |
+| `4` | `OBS:` | `7`（Observation 正文） | `0` | `0` |
+| `5` | `7` | `ANS:7`（Assistant 最终答案） | **`1`**（训练模型读完沙箱结果输出答案） | 错置 `0`：**漏训最终答案生成！** |
+
+### 2.6 选型决策树与临界拐点矩阵（Decision Tree & Scaling Thresholds）
+
+```mermaid
+flowchart TD
+    S0["构建多轮 Agentic RL 训练基础设施"] --> Q1{"模型形态与集群规模?"}
+    Q1 -->|"单卡至 128 卡稠密模型 (7B-72B)"| Q2{"轨迹耗时方差极大 (P99/P50 >= 5x)?"}
+    Q2 -->|"否 (数学/短工具调用)"| VERL["首选 verl (Colocated 3D-HybridEngine, 严格 On-Policy)"]
+    Q2 -->|"是 (长程 Coding/SWE/Browser)"| Q3{"偏向标准化 Gym 实验还是极简三体异步?"}
+    Q3 -->|"标准多环境 Gym + TITO"| SKY["选 SkyRL (Async Generator + SkyRL-Gym)"]
+    Q3 -->|"全异步高吞吐 / 去中心化"| PRIME["选 AReaL (可中断热更) 或 prime-rl (三体异步 + TIS)"]
+    Q1 -->|"超大 MoE (100B-1T) 或百卡至千卡集群"| Q4{"是否重度绑定 Megatron + SGLang?"}
+    Q4 -->|"是"| SLIME["首选 THUDM/slime (Megatron <-> SGLang 分桶同步 + FP8 Rollout)"]
+    Q4 -->|"否 (PyTorch 原生 Monarch/TorchTitan 栈)"| FORGE["选 meta-pytorch/torchforge (Monarch + TorchStore RDMA)"]
+```
+
+| 决策维度 | Colocated 共卡分时（`verl`） | Disaggregated 全异步（`AReaL` / `prime-rl`） | 超大 MoE 专精（`slime`） | PyTorch 原生（`torchforge`） |
+| :--- | :--- | :--- | :--- | :--- |
+| **策略滞后（Staleness）** | 严格 $\Delta v = 0$（最稳收敛） | $1 \le \Delta v \le k$（需陈旧度门控 + IS 裁剪） | 可按任务在共卡与异步间切换 | 异步版本号校验 + ReplayBuffer 门控 |
+| **核心切换瓶颈** | AllGather 瞬间显存尖峰与同步尾等 | P/D/Train 卡数静态配比失衡 | 跨 EP/PP/TP 的 MoE 专家参数重排 | RDMA / NVLink 与前沿 Monarch 依赖 |
+| **沙箱与 Agent 接入方式** | 引擎内嵌 Async Agent Loop | 独立 Orchestrator / OpenAI 代理 | SGLang Router 透明代理外部 Harness | Monarch Async `Service` 组合 |
+| **推荐起步团队画像** | 算法-系统混合团队快速出基线 | 拥有 64+ 卡且被长尾气泡严重拖累的团队 | 训练 100B+ MoE 模型的大厂后训练组 | 深度共建 TorchTitan / DTensor 底座团队 |
+
+### 2.7 生产事故与排障手册（Production War Stories & Debugging Playbook）
+
+#### 事故 1：Observation 掩码错位 1 位引发的“自问自答幻觉雪崩”
+- **故障现象**：某 32B Coding Agent 在跑 GRPO 第 40 步时，训练集 Reward 突然在几步内离奇跳涨，但验证集真实通过率暴跌至 8%，抽查生成文本发现模型在发出 `<tool_call>` 后竟**自己紧接着伪造出 `<tool_response>All 12 tests passed!</tool_response>`**，且 KL 散度呈指数发散。
+- **第一性原理根因**：数据打包脚本把 `loss_mask` 按字符切片对齐后忘记左移 1 位（直接拿 `mask[:, :-1]` 乘以 `logprobs`），导致每条正奖励轨迹里紧跟 Assistant 结尾的 `<tool_response>` 起始 Token 的 `shift_mask` 全变成了 `1`！模型梯度直接把“自己续写工具成功输出”当成了高回报捷径，彻底练废。
+- **排障定位与永久修复**：
+  1. 抽取 1 个微批打印所有 `shift_mask == 1` 位置对应的解码文本，一眼看到混入了 `<tool_response>` 标签；
+  2. 强制落地 **Token-In-Token-Out（TITO）+ 逐位对齐单测断言**（覆盖多轮连续调用、空输出、截断末尾三种边界），并在训练前向里加运行期保护断言：一旦 `shift_mask == 1` 集合命中 `<tool_response>` 专属 Token ID 立即 `RuntimeError` 熔断停训。
+
+#### 事故 2：重分词漂移（Retokenization Drift）与训推数值偏差叠加导致策略坍塌
+- **故障现象**：团队上线全异步 FP8 vLLM Rollout + BF16 FSDP2 Trainer 后，前 80 步 Reward 稳步爬升，第 90 步起突然出现 `ratio_mean` 从 `1.00` 飘移到 `1.38`、`grad_norm` 频繁 NaN、输出退化为重复无意义感叹号。
+- **第一性原理根因**：双因叠加——① Rollout 结束后把多轮对话还原为 Markdown 字符串送给 Trainer 重新分词，BPE 在代码块反引号与换行边界合并出错（重分词漂移），导致约 1.5% 的位置 `token_ids` 与 Rollout 采样时对不上；② 即使 Token 一致，FP8 推理核与 BF16 训练核在低概率探索 Token 上的 `log_prob` 差值可达 `0.5–2.0`，经指数 $\exp(\Delta \log p)$ 放大成极端重要性权重炸穿梯度！
+- **排障定位与永久修复**：
+  1. 在离线诊断脚本中把同一组权重与同一条 TITO `token_ids` 分别喂给 vLLM 与 FSDP2，画出 `|lp_infer - lp_train|` 的 P99 分布图（发现尾部 $> 1.5$）；
+  2. 一是彻底切换到 **TITO 原始 Token IDs 直通**，消灭重分词漂移；二是引入 **`prime-rl` 风格 Token 级截断重要性采样（TIS/MIS）**，记录推理侧真实 `rollout_logprobs` 并在 `|lp_train - lp_infer| > threshold` 时截断比值或屏蔽异常高方差样本，彻底稳住千步长程收敛。
+
+#### 事故 3：千并发 `pytest` 沙箱风暴击穿宿主机 PID 与 OverlayFS 引发集群假死
+- **故障现象**：扩展到 64 卡并发跑 1,024 条 SWE-bench 多轮轨迹时，每跑 3 步 Rollout 吞吐就会骤降为 0，随后 Ray Worker 纷纷报 `Heartbeat timeout`，登录宿主机发现 `ssh` 都卡顿 20 秒且 `docker ps` 无响应。
+- **第一性原理根因**：未对沙箱调用施加并发背压与预热池，1,024 条轨迹在同 1 秒内并发 `docker run` 触发 OverlayFS 挂载锁竞争，叠加部分模型生成的无限递归/多进程代码打满宿主机 `kernel.pid_max` 与磁盘 IOPS，连带把同机运行的 Raylet 与 vLLM 控制进程全部饿死！
+- **排障定位与永久修复**：
+  1. 宿主机查看 `dmesg`（满屏 `cgroup: fork rejected by pids controller` / `blocked for more than 120 seconds`）与 `iostat -xz 1`（磁盘 `%util = 100%`）；
+  2. 将沙箱计算节点与 GPU 节点**物理分离**，在沙箱网关加 **固定容量 Warm Pool + 全局 Semaphore 背压**，单容器强制配置 `--pids-limit=64 --memory=2g --cpus=1 --network=none` + 独立 tmpfs 内存盘，并在超时后以进程组 `SIGKILL` + 强制销毁重建杜绝僵尸残留。
 
 ## 3. 工程实战与最小可运行代码
 
@@ -243,6 +336,26 @@ if __name__ == "__main__":
     train_toy_grpo()
 ```
 
+### 本节实验预期定量输出对照表
+
+| 运行脚本 / 实验环节 | 关键观察指标 | 健康参考值 | 异常信号与排查指向 |
+| :--- | :--- | :--- | :--- |
+| `0` 节极简玩具 | GRPO 组内标准化优势 + `shift_mask` 对齐序列 | `adv = [0.97, -1.21, 0.97, -0.73]`；`shift_mask = [0, 1, 1, 0, 0, 1]` | 若 `shift_mask` 长度为 7 或与 `observation` 位重叠，说明忘记 `raw_mask[1:]` 移位 |
+| `train_toy_grpo()`（本节代码） | 12 步奖励变化、Loss 稳定性与 Observation 断言 | `assert all(m == 0 ...)` 100% 通过；`mean_reward` 随步数抬升无 NaN | 若报 `FATAL: Observation token leaked`，说明工具输出切片越界 |
+| Tier 0 Kata (`agentic-rl-infra`) | `build_trajectory_loss_mask`、GRPO Clip、Schulman KL | 全部单元测试绿灯；Schulman KL 恒 $\ge 0$；`--mode bugs` 复现幻觉污染 | 若 KL 出现负值说明错用了一阶近似 $\log \pi_\theta - \log \pi_{\text{ref}}$ |
+| Lab 2（0.5B/1.5B 50 步消融） | 正确掩码组 vs 关闭掩码组准确率与 KL | 正确组验证准确率升 **$\ge 15\%$** 且 KL 平稳；关闭组 KL 飙升并自造 `<tool_response>` | 若正确组也不涨分，检查组内全 0 奖励（方差为 0 无学习信号）或学习率过小 |
+
+### 工程落地 8 项上线前核对清单（Checklist）
+
+1. **TITO 零重分词漂移**：多轮 Rollout 直接保存原始 `token_ids` 与 `rollout_logprobs` 送入训练器，绝不还原为字符串再重新分词；
+2. **Observation 掩码运行时熔断**：训练步中持续断言所有环境特殊标签（`<tool_response>` 等）的 `shift_mask` 严格为 `0`；
+3. **Schulman 非负 KL 校验**：采用二阶无偏非负估计器 $e^{\log \pi_{\text{ref}} - \log \pi_\theta} - (\log \pi_{\text{ref}} - \log \pi_\theta) - 1$，杜绝一阶近似产出负 KL 导致梯度反向；
+4. **全同奖励组过滤（Zero-Variance Group）**：当同题 $G$ 条轨迹全部成功或全部失败（$\sigma_r = 0$）时，优势全 0 应标记跳过或触发动态重采样（DAPO 策略）提升有效梯度密度；
+5. **训推数值偏差监控与 TIS 保护**：记录每步 `mean/p99(|lp_train - lp_rollout|)`，在开启 FP8 Rollout 或跨引擎异步时启用 Token 级截断重要性采样修正；
+6. **显存峰值与 Chunked Loss 护栏**：大词表长上下文训练开启 Chunked Cross-Entropy / Liger-Kernel，防止 `[B, S, 152K]` FP32 Logits 触发 OOM；
+7. **长尾 Straggler 隔离与陈旧度门控**：异步模式严格限制 `max_async_level`（如 $\le 2$），同步模式配置单轨迹软超时 + Oversampling 早停；
+8. **沙箱与 Verifier 防作弊**：沙箱与 GPU 物理隔离、强制 `pids/mem/cpu/wall-time` 四限额，Verifier 在只读镜像挂载测试集防止模型 `rm -rf tests/` 或硬编码返回值作弊。
+
 ## 4. 融通精讲：开源书 × 公开课 × 标杆源码 × 论文合流
 
 ### 4.1 多源知识融通（统一视角与关键洞察）
@@ -362,17 +475,28 @@ if __name__ == "__main__":
 | 标杆对照源码 | **OpenRLHF** & **Agent-R1** | Ray PlacementGroup NCCL Broadcast 分离卡池对照、`BaseToolEnv` 步骤级 Observation Loss Masking | [`OpenRLHF/OpenRLHF`](https://github.com/OpenRLHF/OpenRLHF) · [`AgentR1/Agent-R1`](https://github.com/AgentR1/Agent-R1) |
 
 ## 5. 知识掌握清单
-- [ ] 能画出完整 Agentic RL 单步数据流：Prompt 采样 → 多轮 Rollout + 沙箱交互 → Verifier 打分 → 优势估计 → Actor 更新 → Weight Sync
-- [ ] 能从显存、模型副本数与通信量三方面定量对比 GRPO 与经典 PPO
-- [ ] 讲清 `verl`（HybridFlow）的 Single-Controller 与 Multi-Controller 分工，以及 `3D-HybridEngine` 的零冗余权重重切分机理
-- [ ] 能对比 Colocated 共卡模式与 Disaggregated 异步分离模式在气泡率、显存和 Off-Policy 滞后上的权衡
-- [ ] 掌握治理长尾 Straggler 轨迹的三大工程手段（Partial Rollout、Oversampling、沙箱暖池与硬超时背压）
-- [ ] 能精准写出多轮对话的 `loss_mask` 移位对齐代码，零 Off-by-one 误差地屏蔽所有 Observation Tokens
-- [ ] 在单卡上独立跑通第 3 节 GRPO 闭环并观察奖励与显存曲线
+- [ ] `[L1]` 能画出完整 Agentic RL 单步数据流：Prompt 采样 → 多轮 Rollout + 沙箱交互 → Verifier 打分 → 优势估计 → Actor 更新 → Weight Sync
+- [ ] `[L1]` 能从显存、模型副本数与通信量三方面定量对比 GRPO（$16\text{–}18\Psi$）与经典 PPO（$36\Psi$）
+- [ ] `[L1]` 能精准写出多轮对话的 `loss_mask` 移位对齐代码（`shift_mask = pad_mask[:, 1:]`），零 Off-by-one 误差地屏蔽所有 Prompt 与 Observation Tokens
+- [ ] `[L2]` 讲清 `verl`（HybridFlow）的 Single-Controller 与 Multi-Controller 分工，以及 `3D-HybridEngine` 的零冗余权重重切分机理与显存峰值瞬间
+- [ ] `[L2]` 能对比 Colocated 共卡模式与 Disaggregated 异步分离模式（`AReaL` / `prime-rl`）在气泡率、显存和 Off-Policy 陈旧度上的权衡，并会手算 Straggler 气泡率
+- [ ] `[L2]` 掌握治理长尾 Straggler 轨迹与沙箱雪崩的工程手段（Partial Rollout、Oversampling 早停、Warm Sandbox Pool、四维 cgroup 限额与 Semaphore 背压）
+- [ ] `[L2]` 在单卡上独立跑通第 3 节 GRPO 闭环并观察奖励、Schulman 非负 KL 与显存峰值曲线
+- [ ] `[L3]` 能解释 **TITO（Token-In-Token-Out）** 为何能根治多轮重分词漂移，并说明 `SkyRL` 与 `slime` SGLang Router 的零侵入接入范式
+- [ ] `[L3]` 能分析“同版权重下推理引擎（vLLM/FP8）与训练引擎（FSDP2/BF16）的 `log_prob` 数值不一致”问题，并写出 Token 级截断重要性采样（TIS/MIS）稳定修复方案
+- [ ] `[L3]` 能按模型形态（稠密 vs 超大 MoE）与集群规模，在 `verl`、`AReaL`、`slime`、`SkyRL`、`torchforge`、`prime-rl` 六大标杆框架中给出定量选型决策
 
 ## 6. 动手 Lab / 实战任务
 
 > **内置 Red→Green Kata 速跑（Tier 0 纯 CPU）**：先跑 `python scripts/run-labs.py --node agentic-rl-infra` 观察红灯（`TODO`），在 `labs/exercise.py` 实现多轮 `build_trajectory_loss_mask`（含 next-token 移位对齐）、组内优势、GRPO 裁剪目标与 Schulman KL 直到全绿，再用 `--mode bugs` 复现 Observation 泄漏与 Off-by-one 错位事故（参考实现见 `labs/solution.py`）。
+
+### Kata 验收契约表（Contract Matrix）
+
+| 验证环节 | 入口命令 / 文件 | 核心不变量与通过门槛 | 故障注入对照（`--mode bugs`） |
+| :--- | :--- | :--- | :--- |
+| Tier 0 Red→Green Kata | `python scripts/run-labs.py --node agentic-rl-infra` | `shift_mask` 零 Off-by-one 且全 Observation 恒为 `0`；组内优势均值 0；GRPO Clip 正确处理正负优势；Schulman KL 严格非负 | 漏掩码 Observation 与未移位 `raw_mask[:-1]` 引发梯度污染 |
+| Lab 1 `verl` 架构精读 | `./notes/verl-arch.md` | 标注源码行号绘制 `ray_trainer.py` + `fsdp_vllm.py` 权重重切分时序与显存峰值瞬间，对照 OpenRLHF 4 项差异 | 混淆“落盘加载”与“micro-DP AllGather 零冗余就地重排” |
+| Lab 2 单卡多轮 GRPO | `Qwen2.5-0.5B/1.5B`（LoRA+BF16） | 正确掩码组 50 步验证准确率升 **$\ge 15\%$** 且 KL 平稳；关闭掩码组清晰复现 KL 飙升或自造 `<tool_response>` | 全 0 组方差坍塌或 Observation 泄漏导致模型练废 |
 
 ### Lab 1：`verl` 架构精读与全链路时序图绘制
 - **执行步骤**：克隆并精读 `volcengine/verl` 的 `ray_trainer.py` 与 `fsdp_vllm.py`（权重同步逻辑），在 `./notes/verl-arch.md` 中绘制一张完整时序图，标注 FSDP2 训练态权重如何卸载优化器、经 `AllGather` 重排进 vLLM TP 推理权重，并列出与 OpenRLHF 异步卡池的 4 项工程差异。
@@ -382,9 +506,15 @@ if __name__ == "__main__":
 - **执行步骤**：将第 3 节脚本升级为接入 `Qwen/Qwen2.5-0.5B-Instruct`（LoRA + BF16 + Gradient Checkpointing，单卡 12~24GB 可跑），构造 200 道确定性 Python 计算/列表处理题，跑 50 步 GRPO（$G=4$）。额外做一组消融：**故意关闭 Observation 掩码（全置 1）** 对比训练稳定性。
 - **定量验收标准**：正确掩码组在 50 步内验证集工具调用准确率上升 **≥ 15%** 且 KL 散度保持平稳；关闭掩码组清晰复现 KL 飙升或幻觉输出 `<tool_response>` 现象，附完整训练日志与显存峰值记录。
 
+### 进阶挑战任务（Stretch Challenges）
+
+- **`[S1]` 双峰 Straggler 异步气泡仿真器**：用纯 Python 仿真 64 并发轨迹（90% 耗时 3 s + 10% 耗时 30 s），定量对比“纯同步屏障”“Oversampling 早停”“AReaL 可中断全异步（限制 $\Delta v \le 2$）”三种策略的有效吞吐（`traj/s`）与 GPU 空转气泡率。
+- **`[S2]` TITO vs Retokenization Drift 实测探针**：用真实 Qwen2.5 Tokenizer 对 50 条多轮工具调用对话分别执行“逐轮拼接原始 `token_ids`（TITO）”与“合并成完整字符串再 `encode()`”，统计发生 Token ID 错位的样本占比与错位边界特征。
+- **`[S3]` 训推数值偏差 TIS 稳定性测试**：在 Lab 2 的 GRPO 循环中人为给 `old_lp` 注入均值为 0、尾部达 `1.5` 的模拟 FP8/BF16 数值扰动，对比无保护标准 GRPO 与加 Token 级截断重要性采样（TIS）的梯度范数 `grad_norm` 稳定性曲线。
+
 ## 7. 过关自检题（含折叠参考要点）
 
-1. **为什么多轮 Agentic RL 必须用 `loss_mask` 把所有 Observation Tokens 掩码为 0？如果在做 Next-Token 移位（`shift_mask = pad_mask[:, 1:]`）时错位了 1 个 Token 会发生什么？**
+1. **`[L1]` 为什么多轮 Agentic RL 必须用 `loss_mask` 把所有 Observation Tokens 掩码为 0？如果在做 Next-Token 移位（`shift_mask = pad_mask[:, 1:]`）时错位了 1 个 Token 会发生什么？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -393,29 +523,66 @@ if __name__ == "__main__":
 
 </details>
 
-2. **对比 Colocated（共卡分时 + 3D-HybridEngine）与 Disaggregated（独立 Rollout/Train 异步卡池），你如何根据集群规模和任务特征做选型？**
+2. **`[L1]` 在 GRPO 相比 PPO 省掉 Critic 模型之后，32B 模型静态显存降幅有多大？整个系统的下一块显存与吞吐瓶颈又转移到了哪里？**
+
+<details><summary>参考思路与定量要点</summary>
+
+- **静态显存直降 50%–55%**：PPO 需常驻 Actor + Critic + Ref + RM 共 $36\Psi$（32B 达 1,152 GB）；GRPO 移除 Critic 与 RM 后仅剩 $16\text{–}18\Psi$（512–576 GB）。
+- **显存新瓶颈**：Rollout 阶段的大组并发 KV Cache（$B \times G \times S$，尤其 $G=8\sim 16$ 且长思维链时）以及反向传播阶段的 Activations + 巨型 FP32 Logits 张量（`[B, S, 152K]` 动辄 10 GB+/卡，需 Chunked Cross-Entropy / Liger-Kernel 消除）。
+- **吞吐新瓶颈**：彻底转移到 **Rollout 长尾解码（70%–85% 墙钟）+ 高并发沙箱执行 I/O**。
+
+</details>
+
+3. **`[L2]` 对比 Colocated（共卡分时 + 3D-HybridEngine）与 Disaggregated（独立 Rollout/Train 异步卡池），你如何根据集群规模和任务特征做选型？**
 
 <details><summary>参考思路与定量要点</summary>
 
 - **Colocated 选型条件**：中小规模集群（如 8~128 卡）、轨迹长度方差可控、追求严格 On-Policy 收敛与极高显存复用率。通过 `3D-HybridEngine` 消除额外副本，每张卡既服务吞吐又参与训练。
-- **Disaggregated 异步选型条件**：千卡大集群 + 超长多轮 Coding/Research Agent（单条轨迹从 10 秒到 10 分钟不等）。此时同步等待的 Straggler 气泡可能吃掉 60% 以上算力，拆出独立 Rollout 卡池持续喂给缓冲队列，并限制最大策略滞后步数（如 $\Delta v \le 2$）配合重要性采样裁剪，能把有效吞吐拉高 2~3×。
+- **Disaggregated 异步选型条件**：百卡~千卡大集群 + 超长多轮 Coding/Research Agent（单条轨迹从 3 秒到数分钟不等）。此时同步等待的 Straggler 气泡可吃掉 60%–80% 算力，拆出独立 Rollout 卡池持续喂给缓冲队列，并限制最大策略滞后步数（如 $\Delta v \le 2$）配合可中断热更与重要性采样裁剪，能把有效吞吐拉高 **2.5×–3.5×**。
 
 </details>
 
-3. **在 GRPO 相比 PPO 省掉 Critic 模型之后，整个系统的下一块显存与吞吐瓶颈转移到了哪里？**
+4. **`[L2]` 当 1000 个并发 Coding Rollout 同时触发 `pytest` 或 Docker 编译时，系统最先崩溃的往往是哪一环？怎么用 Agent Infra 手段兜底？**
 
 <details><summary>参考思路与定量要点</summary>
 
-- **显存转移**：Critic 消失后，Rollout 阶段的大组并发 KV Cache（$B \times G \times S$，尤其 $G=8\sim 16$ 且长思维链时）以及反向传播阶段的 Activations + Logits 巨型张量（`[B, S, 152K]` FP32 占数 GB）成为首要显存峰值，需要 Chunked Cross-Entropy / Liger-Kernel 与 Prefix Sharing 优化。
-- **吞吐转移**：完全转移到 **Rollout 长尾解码 + 高并发沙箱执行 I/O**。
+- **最先崩溃点**：宿主机级联资源枯竭——冷启动大量容器打爆 Docker Daemon / OverlayFS inode、fork 炸弹耗尽内核 PID/内存、编译缓存并发写打满磁盘 IOPS，反过来阻塞 Rollout Worker 引发心跳超时雪崩。
+- **兜底架构**：① 沙箱节点与 GPU 节点物理隔离；② 预热固定规模的 **Warm Sandbox Pool**，按需借用并在超时或异常后直接销毁补新；③ 沙箱网关加 **Semaphore 限流 + 有界排队背压**；④ 单容器强制 cgroup CPU/Memory/PIDs/Wall-time 硬上限 + 只读测试集挂载防 Verifier 作弊。
 
 </details>
 
-4. **当 1000 个并发 Coding Rollout 同时触发 `pytest` 或 Docker 编译时，系统最先崩溃的往往是哪一环？怎么用 Agent Infra 手段兜底？**
+5. **`[L2]` 为什么在多轮 Agentic RL 中不能把 Rollout 生成的对话拼成纯文本再交给 Trainer 重新 `tokenizer.encode()`？工业界用什么契约根治这一问题？**
 
 <details><summary>参考思路与定量要点</summary>
 
-- **最先崩溃点**：宿主机级联资源枯竭——冷启动大量容器打爆 Docker Daemon / overlayfs inode、fork 炸弹耗尽内核 PID/内存、编译缓存并发写打满磁盘 IOPS，反过来阻塞 Rollout Worker 引发超时雪崩。
-- **兜底架构**：① 预热固定规模的 **Warm Sandbox Pool**，按需借用并在归还时快照重置；② 沙箱网关加 **Semaphore 限流 + 有界排队背压**，严禁无界打穿宿主机；③ 为每个容器强制设定 cgroup CPU/Memory/PIDs/Wall-time 四个硬上限并配后台僵尸回收协程。
+- **Retokenization Drift（重分词漂移）**：BPE 分词器的合并决策受相邻字符上下文影响，把多轮生成文本重新编码后，可能在特殊角色标记、标点或代码块边界产出与 Rollout 采样时不同的 `token_ids`；
+- **训练危害**：`old_logprobs` 是按 Rollout 原始 Token 序列算出来的，重分词后送入 Trainer 重算的 `new_logprobs` 位置和 Token 都错位，导致重要性比值 $\rho_t = \pi_\theta / \pi_{\text{old}}$ 严重失真、KL 异常跳升甚至梯度爆炸；
+- **根治契约（TITO）**：像 `SkyRL` 与 `slime` 那样贯彻 **Token-In-Token-Out**——Rollout 侧原样保留每轮生成的 `token_ids` 与 `rollout_logprobs`，仅对新到达的外部 Observation 片段单独分词追加并标 `loss_mask=0`。
+
+</details>
+
+6. **`[L3]` 为什么即便完全消除了策略滞后（$\Delta v = 0$）并做到了 TITO，在“FP8 vLLM Rollout + BF16 FSDP2 Trainer”组合下长程 RL 依然可能训练崩塌？如何定量诊断并修复？**
+
+<details><summary>参考思路与定量要点</summary>
+
+- **根因（Train-Inference Kernel Mismatch）**：推理引擎（FP8 量化权重/激活、PagedAttention、FlashInfer）与训练引擎（BF16、FlashAttention）底层数值精度与浮点归约顺序不同，对同一 Token 计算出的 `log_prob` 存在微小偏差；在长尾探索 Token（低概率区）这种偏差可达 `1.0+`，进入 $\exp(\log \pi_\theta - \log \pi_{\text{behav}})$ 后产生剧烈离群重要性权重，累积多轮后引爆梯度；
+- **诊断方法**：固定同版权重，对同一批 TITO 轨迹计算推理侧 `lp_rollout` 与训练侧 `lp_train` 的逐 Token 差值分位数（盯 P99 偏差）；
+- **工业修复**：在损失函数中保留推理侧真实采样概率 `lp_rollout` 作为行为策略分母，引入 **`prime-rl` 风格 Token 级截断重要性采样（TIS / MIS）** 对极端比值实施上界截断或掩码剔除，必要时将关键归一化层/输出头保持高精度同步。
+
+</details>
+
+7. **`[L3 · Staff 系统架构追问]` 假设你带队在 256×H100 集群上为一个 70B Coding Agent 做大规模多轮 GRPO 后训练（单条轨迹 5–20 轮，需在容器里跑真实 Git 仓库 `pytest`，90% 轨迹 15 秒完成、10% 长尾耗时 180 秒）。请分三轮给出整体拓扑设计、卡数配比与稳定性护栏。**
+
+<details><summary>参考思路与 Staff 三轮深度回答要点</summary>
+
+- **第 1 轮（拓扑选型与卡池切分）**：
+  - 面对 **P99/P50 高达 12× 的极端长尾方差**，纯同步 Colocated 会把 75%+ GPU 烧在空等屏障上，因此果断采用 **Disaggregated 全异步架构**（参考 `AReaL` / `slime` / `prime-rl`）：按 Rollout 占 ~75% 耗时特征，初配 **192 卡 Rollout 池**（48 组 TP=4 SGLang/vLLM 实例开启 RadixAttention 多轮前缀复用 + FP8 Rollout）+ **64 卡 Trainer 池**（FSDP2/Megatron BF16），并配备完全独立物理隔离的 **CPU 沙箱集群**（数千预热容器 + 镜像本地 NVMe 缓存）；
+  - 控制面采用 SGLang Router / OpenAI 兼容 Orchestrator 代理外部 Coding Agent Harness，原样透传 TITO `token_ids` 与 `rollout_logprobs`。
+- **第 2 轮（权重热更、长尾治理与动态再平衡）**：
+  - **可中断热更 + 有界陈旧度**：采用类似 `AReaL` 的可中断生成或 `max_async_level <= 2` 版本门控——Trainer 每产出新版本权重经跨机 IB RDMA（或 NCCL Broadcast）分桶推送到 Rollout 池，单次 70B 权重新版同步压至数秒内；超龄轨迹按版本号直接丢弃或由解耦近端锚点加 IS 裁剪吸收；
+  - **动态配比闭环**：监控 Rollout Buffer 积压深度与平均策略滞后 $\overline{\Delta v}$——若 Buffer 枯竭说明 Rollout 不足，动态把部分节点切入生成池；若积压过深说明滞后风险抬升，降速限流防止算力浪费在超龄轨迹上。
+- **第 3 轮（算法-系统联合稳定性与防作弊护栏）**：
+  - **数据与梯度完整性**：强制 TITO 零重分词、运行时断言 `<tool_response>` 位 `shift_mask == 0`、启用 Schulman 非负 KL、过滤全 0 方差题组、接入 **TIS/MIS** 兜住 FP8 Rollout ↔ BF16 Train 数值漂移；
+  - **沙箱防作弊与混沌容错**：测试脚本与 Git 基准提交以只读卷挂载并校验 SHA-256 杜绝 Agent 篡改单测骗分；沙箱执行超时 `SIGKILL` 整组进程并销毁重建；Rollout/Trainer 任一节点掉卡时，控制面自动摘除故障实例并从最新 Async Checkpoint 无缝续训。
 
 </details>

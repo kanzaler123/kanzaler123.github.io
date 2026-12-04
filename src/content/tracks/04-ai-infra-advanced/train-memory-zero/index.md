@@ -41,6 +41,16 @@ for name, vram_gb, comm_x in configs:
   2. **激活重计算（Checkpointing）**：前向扔掉中间草稿纸，反向用到时重算一遍（多花 33% 算力省 80% 激活显存）；
   3. **ZeRO-1/2/3（FSDP）**：逐级把优化器、梯度、权重按卡数切分，用可控通信换取 $N$ 倍显存容量。
 
+### 0.4 初学者常见误区（Myth vs Reality）
+
+| 常见误区（Myth） | 工程真相（Reality） |
+| :--- | :--- |
+| **误区 1**：开启 BF16 混合精度训练后，静态模型显存会从 $16\Psi$ 直接腰斩成 $8\Psi$。 | **一字节都没省！** 因为仍必须存 BF16 权重($2\Psi$) + 梯度($2\Psi$) + **FP32 Master Weights ($4\Psi$)** + FP32 AdamW $m,v$ ($8\Psi$) = 依然是 **$16\Psi$**（若配 FP32 梯度累积缓冲甚至是 **$18\Psi$**）。BF16 省的是**激活值体积减半**与吃满 Tensor Core 算力！ |
+| **误区 2**：BF16 动态范围跟 FP32 一模一样（$10^{\pm 38}$），所以不需要 Loss Scaling，也不需要 FP32 Master Weights。 | 不需要 Loss Scaling 是对的，但**绝对不能省 FP32 Master Weights**！BF16 只有 7 位尾数（精度步长 $\sim 0.78\%$），单步微小权重更新 $\Delta w \approx 10^{-4}$ 加到 $w=1.0$ 上会被直接舍入吞没（Swamping），导致训练彻底停滞。 |
+| **误区 3**：开启 ZeRO-1 和 ZeRO-2 省了 75%–87.5% 静态显存，代价一定是大幅增加多卡通信量。 | **零额外通信！** ZeRO-1/2 只是把 DDP 原本的一次 `AllReduce`（$2\Psi$）拆为等价的 `ReduceScatter`($1\Psi$) + 本地优化器步 + `AllGather`($1\Psi$)，通信总字节数与 DDP 严格完全一致！唯有 ZeRO-3 / FSDP 才增加 50% 通信至 $3\Psi$。 |
+| **误区 4**：只要开到 ZeRO-3 / FSDP，训练长上下文（如 16K–32K）就绝对不会再 OOM。 | ZeRO-3 **只切分静态显存，完全不切分单卡的动态激活值**！长上下文下每卡仍需独立存储自己 micro-batch 的全部前向激活 + 当前层未切分权重 + 超大词表 FP32 Logits，不配 FlashAttention、Checkpointing 或 SP/CP 照样秒炸 OOM。 |
+| **误区 5**：训练脚本跑通 Step 0 没 OOM，后面就不会 OOM 了。 | PyTorch `AdamW` 的一阶/二阶动量状态 $m, v$（高达 $8\Psi$！）是在 <strong>Step 0 末尾第一次 `opt.step()` 时才延迟分配（Lazy Allocation）</strong>的！因此真正峰值显存总是出现在 **Step 1 的前反向**，做显存压测至少必须跑满 3 步。 |
+
 ## 1. 为什么必须解决它？（第一性原理与真实痛点）
 
 许多初学者有一个致命直觉误区：“7B 模型权重用 BF16 存只要 $7\text{B} \times 2\text{ B} = 14\text{ GB}$，我的 24GB RTX 4090 应该能轻松微调吧？”——现实是哪怕 `batch_size=1`、`seq_len=128` 也会瞬间 OOM。
@@ -125,6 +135,93 @@ $$
 新一代 **PyTorch FSDP2（`torch.distributed.fsdp.fully_shard`）** 彻底抛弃 `FlatParameter`，改用 **Per-Parameter `DTensor`**：
 - 每个参数独立沿第 0 维切分（`Shard(0)`），保持原张量语义，天然兼容 `torch.compile`、LoRA 冻结与无痛分布式 Checkpoint（DCP）；
 - **通信-计算重叠（Prefetching）**：在独立 CUDA 通信流上，计算第 $l$ 层矩阵乘的同时提前 `AllGather` 第 $l+1$ 层的 `DTensor` 权重，反向计算第 $l$ 层的同时异步 `ReduceScatter` 第 $l+1$ 层的梯度。只要满足单层计算耗时 $\ge$ 单层 `AllGather` 耗时，ZeRO-3 多出的 50% 通信就能被近乎完全隐藏。
+
+### 2.5 端到端手算案例（Worked Numerical Walkthrough）
+
+以一台真实的 **8×H100 SXM（单卡 80 GB HBM3，机内 NVLink 单向 $450\text{ GB/s}$，实测有效 BF16 算力 $500\text{ TFLOPS}$）** 全参训练 **Llama-3-8B（$\Psi=8.03\text{B}, L=32, h=4096, a=32, V=128{,}256$，单卡 $b=2, s=4096$）** 为例，逐字节把静态、动态、隐形词表大头与通信隐藏条件全部对账清楚：
+
+1. **静态显存逐级对账（总静态 $16\Psi = 128.5\text{ GB}$）**
+   - **纯 DDP ($N=8$)**：$128.5\text{ GB/卡}$ $\Rightarrow$ 80 GB H100 直接启动即 OOM！
+   - **ZeRO-1 ($N=8$)**：$4\Psi + 12\Psi/8 = 32.1 + 12.0 = \mathbf{44.1\text{ GB/卡}}$（立省 84.4 GB，且通信量仍为 $2\Psi$）；
+   - **ZeRO-2 ($N=8$)**：$2\Psi + 14\Psi/8 = 16.1 + 14.1 = \mathbf{30.2\text{ GB/卡}}$（通信量仍为 $2\Psi$）；
+   - **ZeRO-3 / FSDP2 ($N=8$)**：$16\Psi/8 = \mathbf{16.1\text{ GB/卡}}$（外加当前层 + Prefetch 下一层全量权重缓冲约 `~1.0 GB`）。
+
+2. **动态激活 + 隐形 128K 词表 Logits 大头对账（$b=2, s=4096$）**
+   - **未开 FlashAttention & 未开重计算**：
+     - 线性层激活：$34 \cdot s b h \cdot L = 34 \times 4096 \times 2 \times 4096 \times 32 = \mathbf{36.5\text{ GB}}$；
+     - 二次 Attention 激活：$5 \cdot a s^2 b \cdot L = 5 \times 32 \times 4096^2 \times 2 \times 32 = \mathbf{171.8\text{ GB}}$（合计 **208.3 GB**，哪怕开 ZeRO-3 照样瞬间炸卡！）；
+   - **叠加 FlashAttention-2（消除 $O(s^2)$）+ 全量 Checkpointing**：
+     - 32 层边界输入保存：$32 \times (2 \cdot b s h) = 32 \times 67.1\text{ MB} = \mathbf{2.15\text{ GB}}$；
+     - 单层峰值临时激活（反向重算 1 层）：$\sim \mathbf{1.15\text{ GB}}$；
+     - **致命隐形大头 — 128K 大词表 FP32 Cross-Entropy Logits**：
+
+       $$
+       M_{\text{logits}} = b \cdot s \cdot V \times 4\text{ B (FP32)} \times 2\text{ (前向+反向梯度)} = 2 \times 4096 \times 128256 \times 8\text{ B} = \mathbf{8.40\text{ GB}}
+       $$
+
+       （若 `b=4` 直接飙到 **16.8 GB**！采用 **Liger-Kernel / Chunked Fused Cross-Entropy** 沿 Token 维分块算损失，可将此项瞬间压到 $< 0.3\text{ GB}$！）。
+   - **单卡最终峰值总账（FSDP2 + FlashAttn + Full Ckpt + Fused CE）**：
+
+     $$
+     16.1\text{ (Static)} + 1.0\text{ (Prefetch)} + 3.3\text{ (Ckpt Act)} + 0.3\text{ (Fused CE)} + 3.5\text{ (CUDA/Alloc)} \approx \mathbf{24.2\text{ GB}} \ll 80\text{ GB}
+     $$
+
+     剩余 55 GB 宽裕显存甚至允许关闭 Full Ckpt 改用零重算（仅占 `16.1 + 36.5 + 3.5 ≈ 56.1 GB`），直接白捡 **+33% 训练吞吐**！
+
+3. **FSDP2 通信隐藏校验（NVLink vs 跨机 400G IB）**
+   - 本例单卡本地 Token 批大小 $B_{\text{local}} = b \cdot s = 2 \times 4096 = \mathbf{8,192\text{ Tokens/GPU}}$；
+   - 机内 NVLink 重叠门槛：$B_{\min}^{\text{NVLink}} = C_{\text{gpu}} / W_{\text{link}} = 500\text{T} / 450\text{G} \approx \mathbf{1,111\text{ Tokens/GPU}}$ $\Rightarrow 8,192 \gg 1,111$，**通信 100% 被完美隐藏！**
+   - 若直接无脑跨机 8 节点（64 卡）跑纯 ZeRO-3 走单口 400G IB（有效 $45\text{ GB/s}$）：门槛飙至 $B_{\min}^{\text{IB}} \approx \mathbf{11,111\text{–}22,222\text{ Tokens/GPU}}$ $\Rightarrow 8,192 < B_{\min}^{\text{IB}}$，必然暴露通信气泡，必须切换为 **HSDP（机内 8 卡 FSDP2 + 机间 8 节点 DDP）**！
+
+### 2.6 训练显存优化与切分选型决策树及权衡矩阵
+
+```mermaid
+flowchart TD
+    START["全参训练显存预算超单卡上限?"] --> Q1{"瓶颈主要是动态激活还是静态 16*Psi 模型状态?"}
+    Q1 -->|"动态激活主导 (长序列 / 大 Batch)"| ACT["第 1 步: 开启 FlashAttention + Fused Chunked CE<br/>第 2 步: 减小 b 配梯度累积 / Selective Checkpointing<br/>第 3 步: 仍爆则开启 Full Checkpointing (+33% FLOPs)"]
+    Q1 -->|"静态 16*Psi 主导 (7B-70B+)"| Q2{"当前训练规模是单机 (<=8 卡 NVLink) 还是多机 (IB)?"}
+    Q2 -->|"单卡极限微调"| SINGLE["PEFT LoRA/QLoRA 或 ZeRO-Offload CPU<br/>(以 PCIe 带宽换显存容量)"]
+    Q2 -->|"单机 <=8 卡 NVLink"| INTRA["首选 PyTorch FSDP2 (ZeRO-3) 或 ZeRO-2<br/>机内 450GB/s NVLink 轻松 100% 隐藏 Prefetch 通信"]
+    Q2 -->|"多机集群 (64-1024+ 卡)"| Q3{"单机 8 卡 FSDP2 是否已能装下模型静态状态?"}
+    Q3 -->|"能装下 (如 7B-32B)"| HSDP["首选 HSDP (机内 FSDP2 + 机间 DDP)<br/>避开跨机 IB 高频 AllGather 气泡"]
+    Q3 -->|"装不下 (70B-671B)"| D3["升级至 3D 并行 (机内 TP+SP + 跨机 PP + ZeRO-1)<br/>严禁 PP 叠加 ZeRO-3 引发微批重拉灾难!"]
+```
+
+| 显存优化武器 | 削减对象 | 显存削减幅度 | 额外计算 / 通信代价 | 推荐启用优先级 |
+| :--- | :--- | :---: | :--- | :---: |
+| **FlashAttention-2/3** | Attention $O(s^2)$ 激活 | **60%–85% 激活** | **反向反而快 2×–4×**（零净代价） | **P0（无条件必开）** |
+| **Chunked Fused CE (Liger)** | `[b, s, V]` 大词表 Logits | **95% 词表显存** | **更省 HBM 带宽反而提速** | **P0（大词表必开）** |
+| **ZeRO-1 / ZeRO-2** | 优化器 $12\Psi$ / 梯度 $2\Psi$ | **75%–87.5% 静态** | **0 额外通信**（与 DDP 同为 $2\Psi$） | **P0（多卡默认开）** |
+| **FSDP2 / ZeRO-3 (机内)** | 全静态 $16\Psi$ | **$N\times$ 线性切分** | $+50\%$ 通信（NVLink 几乎全隐藏） | **P1（单机大模型主力）** |
+| **Full Checkpointing** | 中间层激活 | **80%–90% 激活** | $+33.3\%$ FLOPs（HFU 升、吞吐降 ~25%） | **P2（显存真紧才开）** |
+| **ZeRO-Offload (CPU)** | 优化器 / 权重卸载内存 | 极大幅突破显存墙 | 受 PCIe $24\text{ GB/s}$ 限制速度大幅下降 | **P3（低预算单机保底）** |
+
+### 2.7 生产级排障实录（Production War Stories & Debugging Playbook）
+
+#### 事故一：训练脚本跑通 Step 0 显存还剩 22 GB，跑到 Step 1 突然原地 `CUDA Out of Memory`！
+- **现场症状**：微调 14B 模型在 80 GB A100 上跑验证，Step 0 的 Forward 和 Backward 丝滑结束，日志打印 `alloc=57.8 GB / 80 GB`；结果刚进 Step 1 的 Forward 就瞬间爆出 `Tried to allocate 1.2 GiB` OOM。
+- **排查根因**：`torch.cuda.memory._record_memory_history()` 导出 `memory_viz` 一眼锁定真相——① `AdamW` 在 Step 0 末尾第一次 `opt.step()` 时才延迟分配一阶/二阶动量 $m, v$（直接暴涨 $8\Psi$ 吃掉 14 GB+）；② 更隐蔽的是 `opt.zero_grad()` 没传 `set_to_none=True`，导致 Step 1 反向梯度和新激活叠加在保留的旧梯度缓冲上，同时 PyTorch Caching Allocator 因长短张量混布产生了 6 GB 不可复用碎片（`reserved - allocated` 差值巨大）！
+- **根治方案**：① 始终使用 `opt.zero_grad(set_to_none=True)`；② 显存测试至少跑满 3 步；③ 设置环境变量 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` 借助虚拟内存段映射彻底根治 Caching Allocator 碎片假 OOM。
+
+#### 事故二：Llama-3（128K 词表）微调时明明开了 Full Checkpointing，激活峰值却比公式多出整整 16 GB！
+- **现场症状**：按 Megatron 激活公式算完静态+重计算总显存应只有 38 GB，但在 `b=4, s=4096` 下实测峰值高达 55 GB 频频 OOM，百思不得其解。
+- **排查根因**：Memory Snapshot 显示最高的那根“针尖尖峰”精准落在 `F.cross_entropy(logits.float(), labels)`！Llama-3 / Qwen2.5 词表膨胀到了 **128,256 / 151,936**，把 `[4, 4096, 128256]` 实体化并强转为 FP32 算损失与梯度瞬间吃掉 **$16.8\text{ GB}$** 瞬态峰值，远超前面 32 层 Transformer 全部重计算激活之和！
+- **根治方案**：替换标准 `nn.CrossEntropyLoss` 为 **Chunked / Fused Linear Cross-Entropy（如 `Liger-Kernel` `LigerFusedLinearCrossEntropyLoss`）**，永不实体化完整的 `[B, S, V]` 大张量，按 4096 Token 切片在片上融合算完 `Linear + CE + dW/dX`，该 16.8 GB 尖峰瞬间缩水到 `< 0.5 GB`！
+
+#### 事故三：将 8 卡 FSDP2（MFU 51%）直接扩容到 64 卡跨机纯 FSDP2，MFU 暴跌至 19%！
+- **现场症状**：8B 模型在单机 8×H100 上跑 FSDP2 满载 MFU 51%，直接把 `world_size` 拉到 8 机 64 卡，期待 8× 线性提速，结果总吞吐只涨了不到 3×，单卡 MFU 惨跌至 19%。
+- **排查根因**：`nsys` 时间线清晰看到每一层算完都在苦等红色 NCCL `AllGather` 与 `ReduceScatter` 阻塞！单卡 `B_local = 4096` Tokens 在跨 64 卡 400G IB 上远低于 Scaling Book 通信隐藏临界点（$11,111\text{–}22,222$ Tokens/GPU），跨机 ZeRO-3 的 $3\Psi$ 高频同步通信彻底暴露。
+- **根治方案**：利用 PyTorch FSDP2 的 2D `DeviceMesh((8, 8))` 一键切换为 **HSDP（机内 8 卡 `Shard(0)` FSDP2 + 机间 8 节点 `Replicate` DDP 分桶异步 `AllReduce`）**，跨机只剩步末 1 次可完全隐藏的梯度通信，MFU 立刻反弹回 **49.5%**！
+
+**显存与碎片诊断 2 条黄金配置/命令**：
+```bash
+# 1. 开启 CUDA 可扩展虚拟内存段，立治大张量反复分配引发的 Caching Allocator 碎片假 OOM
+export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
+# 2. 在代码里录制前 3 步精确分配时间线，拖拽至 https://pytorch.org/memory_viz 看穿每一字节尖峰
+# torch.cuda.memory._record_memory_history(max_entries=100000)
+# ... run 3 steps ...
+# torch.cuda.memory._dump_snapshot("mem_snapshot.pickle")
+```
 
 ## 3. 工程实战与最小可运行代码
 
@@ -218,6 +315,26 @@ if __name__ == "__main__":
     run_profile("BF16 + GradAccum (b=1x4)",  amp_bf16=True,  use_ckpt=False, batch=1, accum=4)
     demo_bf16_swamping()
 ```
+
+**预期定量输出对照表（`memory_ledger_bench.py` · 120M MiniGPT · `vocab=32000, seq=512`）**：
+
+| 实验配置 | 理论静态 ($16\Psi$) | 实测峰值 `Peak Alloc` | 动态激活+词表+临时 (`Act+Tmp`) | 关键定量现象解读 |
+| :--- | :---: | :---: | :---: | :--- |
+| **`FP32 + AdamW (B=4)`** | ~1,830 MB | ~4,650 MB | ~2,820 MB | 静态精确占 $16\Psi$，全精度激活 + `[4,512,32000]` logits 占大头 |
+| **`BF16 AMP + AdamW (B=4)`** | ~1,830 MB | ~3,450 MB | ~1,620 MB | **静态 $16\Psi$ 一字节未减！** 但前向中间激活体积直接砍半 |
+| **`BF16 + Full Ckpt (B=4)`** | ~1,830 MB | ~2,420 MB | **~590 MB** (**省 64%**) | 12 层中间激活几乎清零，剩余大头主要为 FP32 `logits` (256 MB) |
+| **`BF16 + GradAccum (b=1x4)`** | ~1,830 MB | ~2,260 MB | **~430 MB** (**省 73%**) | Micro-batch 缩小 $4\times$，动态激活与 `logits` 同步缩小为 $1/4$ |
+| **`BF16 Swamping Check`** | — | Pure BF16 = `1.000000` | FP32 Master = `0.902344` | 1000 步 `-1e-4` 更新在纯 BF16 上彻底卡死，铁证 Master Weights 必要性 |
+
+**训练显存治理上线前 8 项工程检查清单**：
+1. 开跑前先按静态公式 $M_{\text{static}} = 16\Psi / N$ + 激活公式 + **词表 `b*s*V*8 B` Logits 峰值** 对账，确认留足至少 15% 显存缓冲；
+2. 任何显存基准压测至少跑满 **3 个完整训练步**（覆盖 Step 0 末尾 AdamW 懒分配的 $8\Psi$ 动量台阶），同时打印 `allocated` 与 `reserved`；
+3. 全流程默认开启 `opt.zero_grad(set_to_none=True)` 与 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` 防碎片假 OOM；
+4. 100K+ 大词表模型（Llama-3/Qwen/DeepSeek）必须用 **Fused Chunked Cross-Entropy（如 Liger-Kernel）** 替代原生 `nn.CrossEntropyLoss`；
+5. 优先用 FlashAttention + Selective Recomputation 压激活，只在显存真不够时再开 Full Checkpointing（避免白扔 33% 算力）；
+6. 多机扩展前先算 Scaling Book 通信重叠门槛 $B_{\text{local}} \ge C_{\text{gpu}} / W_{\text{link}}$，跨机 IB 若 $B_{\text{local}}$ 不达标立即改用 **HSDP** 或 **3D + ZeRO-1**；
+7. 严禁把 **PP（大 $m$ 微批）与 ZeRO-3** 盲目叠加，防止单步内反复 `m` 次全网重拉参数砸穿 MFU；
+8. 遇到疑难 OOM 时导出 PyTorch Memory Snapshot（`pytorch.org/memory_viz`），直接定位到精确行号与峰值张量形状再动刀。
 
 ## 4. 融通精讲：开源书 × 公开课 × 标杆源码 × 论文合流
 
@@ -335,16 +452,27 @@ CS336 Assignment 2 要求亲手从零写出两块工业基石，直接戳穿了�
 
 
 ## 5. 知识掌握清单
-- [ ] 能脱口而出 BF16 混合精度 + AdamW 的 $16\Psi$（以及带 FP32 梯度缓冲的 $18\Psi$）每一项的精确字节构成
-- [ ] 能从尾数位 ULP 角度解释为何 BF16 无需 Loss Scaling 却依然离不开 FP32 Master Weights
-- [ ] 能写出单层 Transformer 激活显存的定量组成，并区分线性项 $O(bsh)$ 与二次项 $O(bas^2)$
-- [ ] 理解 Gradient Accumulation、Full Checkpointing（+33% FLOPs）与 Selective Recomputation 的计算-显存权衡
-- [ ] 能独立推导 ZeRO-1、ZeRO-2、ZeRO-3 的单卡静态显存公式及通信量为何是 $2\Psi / 2\Psi / 3\Psi$
-- [ ] 理解 PyTorch FSDP2 `DTensor` 相比 FSDP1 `FlatParameter` 的架构优势及通信 Prefetch 隐藏条件
-- [ ] 会使用 `torch.cuda.memory_stats()` 和 `torch.cuda.memory._record_memory_history()`（PyTorch Memory Snapshot）定位显存尖峰
+- [ ] `[L1]` 能脱口而出 BF16 混合精度 + AdamW 的 $16\Psi$（以及带 FP32 梯度缓冲的 $18\Psi$）每一项的精确字节构成
+- [ ] `[L1]` 能解释为什么 BF16 混合精度并不减少静态显存，而省的是激活显存与 HBM 读写并解锁 Tensor Core 算力
+- [ ] `[L1]` 能从尾数位 ULP 角度解释为何 BF16 无需 Loss Scaling 却依然离不开 FP32 Master Weights（防 Swamping）
+- [ ] `[L2]` 能写出单层 Transformer 激活显存的定量组成 $sbh(10 + 24/t + 5as/ht)$，区分线性项、二次项与隐形大词表 Logits 峰值
+- [ ] `[L2]` 理解 Gradient Accumulation、Full Checkpointing（+33% FLOPs）与 Selective Recomputation 的计算-显存权衡
+- [ ] `[L2]` 能独立推导 ZeRO-1、ZeRO-2、ZeRO-3 的单卡静态显存公式及通信量为何是 $2\Psi / 2\Psi / 3\Psi$
+- [ ] `[L2]` 理解 PyTorch FSDP2 `DTensor` 相比 FSDP1 `FlatParameter` 的架构优势及 ZeRO-R ($P_a, C_B, M_D$) 碎片治理
+- [ ] `[L3]` 能推导 Scaling Book 的 FSDP/ZeRO-3 通信-计算重叠门槛 $B_{\text{local}} \ge C_{\text{gpu}} / W_{\text{link}}$，定量区分机内 NVLink 与跨机 IB 拐点
+- [ ] `[L3]` 能解释为什么工业界常用 HSDP 或 `TP+PP+ZeRO-1`，而规避 `PP + ZeRO-3` 叠加与跨机盲开纯 ZeRO-3
+- [ ] `[L3]` 熟练使用 `torch.cuda.memory._record_memory_history()`（Memory Snapshot）、`expandable_segments` 与 Chunked Cross-Entropy 根治线上 OOM
 
 ## 6. 单卡适配动手 Lab
 > **TDD Kata 快速入口**：先在 `./labs/exercise.py` 实现 $16\Psi$/$18\Psi$ 静态账本、三档重计算激活公式与 ZeRO-1/2/3 计算器，再运行 `python scripts/run-labs.py --node train-memory-zero`（`--mode bugs` 复现 14GB 误区与纯 BF16 权重卡死）。
+
+### Kata 输入/输出验证契约
+
+| 核心验收模块 | 输入契约 | 必须通过的关键不变量 |
+| :--- | :--- | :--- |
+| **静态显存账本（$16\Psi / 18\Psi$）** | 参数量 $\Psi$、数据类型、梯度缓冲选项 | 精确分拆权重、梯度、FP32 Master、AdamW $m,v$，戳穿“7B 只要 14GB”误区 |
+| **三档激活显存计算器** | $(L, b, s, h, a, t)$ 与重计算模式（None / Selective / Full） | 准确反映二次 Attention 项随 $s^2$ 增长及三档削减比与 +33% FLOPs 代价 |
+| **ZeRO-1/2/3 静态与通信计算器** | $\Psi$、DP 卡数 $N$、阶段号 | 精准输出静态公式与通信量（ZeRO-1/2 严格 $2\Psi$、ZeRO-3 为 $3\Psi$） |
 
 ### Lab 1：MiniGPT 训练显存精确对账实验（`./labs/lab1_memory_ledger.py`）
 1. **实验步骤**：将第 3 节的 `MiniGPT` 扩展为同时统计 `alloc_after_model`、`alloc_after_fwd`、`alloc_after_bwd`、`alloc_after_step` 四个阶段的显存，并在 **纯 FP32**、**BF16 AMP**、**BF16 + 全量 Checkpointing**、**BF16 + 4× 梯度累积** 四个模式下各跑 5 步，同时记录 `torch.cuda.memory_reserved()`（缓存池预留）与 `allocated`（真实张量占用），导出理论值与实测值的误差核对表。
@@ -359,9 +487,15 @@ CS336 Assignment 2 要求亲手从零写出两块工业基石，直接戳穿了�
 2. **预期量化验证**：在 `seq_len = 2048` 且使用朴素 Attention（非 FlashAttention）时，仅重算 Attention 即可砍掉 **55%–70%** 的动态显存，而步时增幅不到 **12%**。
 3. **常见踩坑点**：在 PyTorch 2.x 中 `nn.MultiheadAttention` 默认可能自动路由至 Flash/Memory-Efficient SDPA；若想观察传统 $O(s^2)$ Attention 激活爆炸与 Selective Recomputation 对比，请用 `torch.nn.attention.sdpa_kernel(SDPBackend.MATH)` 强制走标准数学路径做对照实验。
 
+### 进阶挑战（Stretch Challenges）
+
+- **`[S1]` 手写 CS336 级 `ShardedOptimizer`（极简 ZeRO-1）**：在单机 4 进程 `gloo` 下不改模型代码，实现只持有本地 $\frac{1}{N}$ 参数分片的自定义优化器，在 `step()` 末尾用 `dist.broadcast` 同步最新参数，验证与单卡 `AdamW` 参数更新 10 步完全一致且优化器状态占用降为 $1/4$。
+- **`[S2]` 实现 Chunked Fused Cross-Entropy 削平 128K 词表尖峰**：把 `MiniGPT` 词表扩到 `128256`，分别用原生 `F.cross_entropy` 与自研沿序列分块（每块 256 Token）计算 Loss 与梯度的自定义 `autograd.Function` 跑单卡对比，实测峰值显存立降数 GB 且梯度精确对齐 `< 1e-5`。
+- **`[S3]` 模拟 FSDP2 跨机通信暴露拐点**：基于 4.1 节 Scaling Book 不等式，写脚本绘制不同 $B_{\text{local}} \in [512, 32768]$ 下“机内 NVLink FSDP2”与“跨机 400G IB FSDP2”的通信暴露占比曲线，精确标出 HSDP 接管拐点。
+
 ## 7. 过关自检题（含折叠参考要点）
 
-1. **用 BF16 混合精度 + AdamW 训练一个 7B 模型（不开启 ZeRO），权重、梯度和优化器状态各自占多少 GB？为什么 BF16 已经和 FP32 有相同的动态范围了，却还必须存一份 FP32 Master Weights？**
+1. **`[L1]` 用 BF16 混合精度 + AdamW 训练一个 7B 模型（不开启 ZeRO），权重、梯度和优化器状态各自占多少 GB？为什么 BF16 已经和 FP32 有相同的动态范围了，却还必须存一份 FP32 Master Weights？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -374,7 +508,7 @@ CS336 Assignment 2 要求亲手从零写出两块工业基石，直接戳穿了�
 
 </details>
 
-2. **为什么 ZeRO-1 和 ZeRO-2 的总通信量与标准 DDP 完全一样（都是 $2\Psi$），而 ZeRO-3 的通信量增加了 50%（变成 $3\Psi$）？多出来的 $1\Psi$ 精确发生在哪一步？**
+2. **`[L1]` 为什么 ZeRO-1 和 ZeRO-2 的总通信量与标准 DDP 完全一样（都是 $2\Psi$），而 ZeRO-3 的通信量增加了 50%（变成 $3\Psi$）？多出来的 $1\Psi$ 精确发生在哪一步？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -384,17 +518,17 @@ CS336 Assignment 2 要求亲手从零写出两块工业基石，直接戳穿了�
 
 </details>
 
-3. **假设 8 卡训练一个 7B 模型开启 ZeRO-3（无 Offload），静态显存每卡只有 14 GB，为什么在单卡 24 GB 显存下开启大序列长度仍可能瞬间 OOM？**
+3. **`[L2]` 假设 8 卡训练一个 7B 模型开启 ZeRO-3（无 Offload），静态显存每卡只有 14 GB，为什么在单卡 24 GB 显存下开启大序列长度仍可能瞬间 OOM？**
 
 <details><summary>参考思路与定量要点</summary>
 
 - ZeRO-3 只切分了**静态显存**（参数、梯度、优化器），它**完全不切分单卡的动态激活值（Activations）**！每张数据并行卡仍需独立保存自己负责的 micro-batch 全部前向激活。
-- 此外，ZeRO-3 在任意时刻仍需在显存中常驻当前正在计算层（以及正在 Prefetch 的下一层）的**全量未切分权重** + 通信临时缓冲区（Communication Bucket）+ CUDA Caching Allocator 内存碎片。
-- 解决大序列 OOM 必须叠加 **Activation Checkpointing**、**FlashAttention**、减小 micro-batch 配合梯度累积，或者引入 **Tensor Parallelism + Sequence Parallelism / Context Parallelism** 切分激活。
+- 此外，ZeRO-3 在任意时刻仍需在显存中常驻当前正在计算层（以及正在 Prefetch 的下一层）的**全量未切分权重** + 通信临时缓冲区（Communication Bucket）+ 超大词表 FP32 Logits 瞬态张量 + CUDA Caching Allocator 内存碎片。
+- 解决大序列 OOM 必须叠加 **Activation Checkpointing**、**FlashAttention**、**Chunked Fused Cross-Entropy**、减小 micro-batch 配合梯度累积，或者引入 **Tensor Parallelism + Sequence Parallelism / Context Parallelism** 切分激活。
 
 </details>
 
-4. **Megatron-LM v3 提出的 Selective Activation Recomputation（选择性激活重计算）为什么专挑 Attention / Softmax / Dropout 重算，却保留线性层（QKV / MLP GEMM）的激活？**
+4. **`[L2]` Megatron-LM v3 提出的 Selective Activation Recomputation（选择性激活重计算）为什么专挑 Attention / Softmax / Dropout 重算，却保留线性层（QKV / MLP GEMM）的激活？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -405,12 +539,45 @@ CS336 Assignment 2 要求亲手从零写出两块工业基石，直接戳穿了�
 
 </details>
 
-5. **同样是跑 ZeRO-3 / FSDP，什么时候适合在跨机 InfiniBand 上开全量 ZeRO-3，什么时候应该改用 HSDP（Hybrid Sharded Data Parallel）？**
+5. **`[L2]` 同样是跑 ZeRO-3 / FSDP，什么时候适合在跨机 InfiniBand 上开全量 ZeRO-3，什么时候应该改用 HSDP（Hybrid Sharded Data Parallel）？**
 
 <details><summary>参考思路与定量要点</summary>
 
 - ZeRO-3 每步需要 $3\Psi$ 通信（且每次前向/反向逐层阻塞在 `AllGather` 上），对网络带宽极度敏感。
-- 当集群规模很大（如 64~512 卡）且机内有高带宽 NVLink（$450 \sim 900\text{ GB/s}$）、机间 IB 带宽低一个数量级（$50\text{ GB/s}$）时，跨机全量 ZeRO-3 的权重 `AllGather` 延迟会远超单层计算时间，导致无法通过 Prefetch 隐藏通信，MFU 暴跌。
-- **HSDP（2D Sharding）** 在**机内 8 卡 NVLink 域做 ZeRO-3 / FSDP**（吃满 NVLink，单机 8 卡即可轻松装下 7B–70B 静态状态），而在**机间 IB 域只做标准 DDP**（仅需反向 1 次 `AllReduce`，大幅减少跨机通信次数且更易被整轮反向计算掩盖）。
+- 根据 Scaling Book 通信隐藏临界不等式 $B_{\text{local}} \ge C_{\text{gpu}} / W_{\text{link}}$：在 H100 + 跨机 400G IB（有效 $45\text{ GB/s}$）上，需要单卡本地吞吐 $B_{\text{local}} \ge 11\text{K}\text{–}22\text{K}$ Tokens 才能把跨机权重 `AllGather` 隐藏在矩阵乘背后；若单卡显存装不下这么大的 Micro-batch，跨机纯 ZeRO-3 必然暴露大片通信气泡、MFU 暴跌。
+- **HSDP（2D Sharding）** 在**机内 8 卡 NVLink 域做 ZeRO-3 / FSDP**（吃满 $450\text{ GB/s}$ NVLink，单机 8 卡即可轻松装下 7B–32B 静态状态且仅需 $B_{\text{local}} \ge 1.1\text{K}$ 即可完美隐藏），而在**机间 IB 域只做标准 DDP**（仅需步末 1 次梯度 `AllReduce`，极易重叠）。
+
+</details>
+
+6. **`[L3]` PyTorch FSDP2（`fully_shard`）为什么彻底弃用了 FSDP1 的 `FlatParameter` 而全面改用 Per-Parameter `DTensor(Shard(0))`？它是如何做到既不丧失大包通信效率、又同时获得单参数灵活性的？**
+
+<details><summary>参考思路与定量要点</summary>
+
+- **FSDP1 `FlatParameter` 的四大痛点**：把整个模块几十个不同参数强行拼成一根 1D 扁平大张量，导致：① 无法对单个参数独立设 `requires_grad=False`（LoRA 与部分冻结极度别扭）；② 同组内无法混放不同 dtype（如 FP8 线性层 + BF16 LayerNorm）；③ 与 `torch.compile` 图追踪冲突频发；④ 分布式 Checkpoint 存盘与换卡数加载极其痛苦；
+- **FSDP2 的双赢解法**：在逻辑模型语义上，每个权重都是独立的 `DTensor`（沿 dim-0 切分 `Shard(0)`），原生支持独立冻结、混合精度、无痛 `DCP` 存盘与 `torch.compile`；而在底层通信执行层，`FSDPParamGroup` 仍会在发起 `unshard()` / `post_backward()` 时用 `foreach_all_gather` / `foreach_reduce_scatter` 把同层一组参数临时打包进连续大通信缓冲区合并发射，**通信大包效率丝毫不输 `FlatParameter`**！
+
+</details>
+
+7. **`[Staff]` 线上排障与架构重构三连追问：团队在 32 张 80 GB H100（4 机 × 8 卡，机内 NVLink 450 GB/s，跨机单口 400G IB 有效 45 GB/s）上用纯 32 路 FSDP2 全参训练一个 32B 模型（152K 大词表，序列长 `s=8192`），当前遇到双重灾难：① `b=2` 直接在 Step 1 OOM；② 降到 `b=1` 虽能跑起来，实测 MFU 却只有惨淡的 21%。请按三步追问拆解根因并把 MFU 拉升至 48%+：**
+   - **追问 A（精确核算 `b=2` 为何在 Step 1 炸卡）**：32B 模型 32 路 FSDP2 单卡静态显存仅 16 GB，怎么会在 80 GB H100 上 OOM？请精确点出 3 个被漏算的吃显存元凶并给字节数。
+   - **追问 B（精确诊断 `b=1` 为何 MFU 暴跌到 21%）**：用 Scaling Book 临界不等式证明单卡 `b=1, s=8192` 在跨机 32 路 FSDP2 下为何通信彻底暴露。
+   - **追问 C（端到端重构方案与预期显存/MFU 对账）**：给出不降词表、不减序列长前提下的完整 4 步改造组合拳（分布式拓扑 + 损失函数 + 重计算策略 + Allocator 配置），并核对改造后的单卡峰值显存与目标 MFU。
+
+<details><summary>Staff 级三连参考架构要点</summary>
+
+- **追问 A（Step 1 OOM 三大元凶精确算账）**：
+  1. **152K 大词表 FP32 Cross-Entropy Logits**：`b=2, s=8192, V=152000` 经 FP32 前反向实体化瞬间吃掉 $2 \times 8192 \times 152000 \times 4\text{ B} \times 2 \approx \mathbf{19.9\text{ GB}}$！
+  2. **未开 Selective/Full Checkpointing 的 64 层线性激活**：32B 模型 $L=64, h=5120$，即使开了 FlashAttention，线性层激活 $34 \cdot s b h L$ 在 `b=2, s=8192` 下高达 $34 \times 8192 \times 2 \times 5120 \times 64 \approx \mathbf{182\text{ GB}}$（仅 `b=1` 也要 91 GB，若不重计算单这一项就彻底击穿 80 GB）；
+  3. **Step 1 AdamW 懒分配 + FSDP2 Prefetch 全量层缓冲 + Allocator 碎片**：16 GB 静态状态在 Step 1 才满载，叠加 2 层未切分权重缓冲（~2 GB）与未开 `expandable_segments` 的碎片（~6–10 GB）直接把卡打爆。
+- **追问 B（`b=1` 跨机 FSDP2 21% MFU 根因）**：
+  - `b=1, s=8192` 时 $B_{\text{local}} = 8,192\text{ Tokens/GPU}$；
+  - 跨 4 机跑纯 32 路 FSDP2 时，每层前向 `AllGather` + 反向 `AllGather` + 反向 FP32 `ReduceScatter` 均需穿越 400G IB（$45\text{ GB/s}$），通信隐藏门槛高达 **$15,000\text{–}22,000\text{ Tokens/GPU}$**；$8,192$ 远低于门槛，超过一半时间耗在跨机 NCCL 同步等待上；叠加可能开启了 Full Checkpointing（再多花 33% 算力），有效 MFU 直接跌至 ~21%！
+- **追问 C（拉升至 48%+ MFU 的四步组合拳）**：
+  1. **拓扑改为 HSDP（`DeviceMesh(4, 8)`：机内 8 卡 FSDP2 + 机间 4 节点 DDP）**：32B 静态 $512\text{ GB}$ 在机内 8 卡分摊仅 **$64\text{ GB/卡}$**？（注意：64 GB 静态已偏紧！更优解是 **`TP=4 (或 8) + SP` 机内 + `DP=8 (或 4)` 配 `ZeRO-1/2`**，或在机内 8 卡用 **`TP=4 + SP` + 跨 4 机 `FSDP2(DP=8)` 配 `b=2` + 梯度累积**：
+     - 若用 **`TP=8 + SP`（机内）+ `DP=4 + ZeRO-2`（跨 4 机 IB）**：静态权重+梯度/8 + 优化器/32 = $\frac{4 \times 32\text{B}}{8} + \frac{12 \times 32\text{B}}{32} = 16 + 12 = \mathbf{28\text{ GB/卡}}$！跨机只有步末 1 次异步 `ReduceScatter + AllGather`（$2\Psi$），经梯度累积 $k=4\text{–}8$ 彻底摊薄为 **< 2% 通信暴露**！
+  2. **激活显存减压**：SP 自动把线性激活除以 8（从 182 GB 暴降至 **~22.8 GB**，直接**无需开 Full Checkpointing** 省回全部 33% 算力！）；
+  3. **词表尖峰清零**：接入 **Liger-Kernel Fused Chunked Cross-Entropy**（或并行词表切分 `VocabParallelCrossEntropy`），把 19.9 GB Logits 尖峰压到 **< 1.0 GB**；
+  4. **碎片与重叠护栏**：设 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` + `opt.zero_grad(set_to_none=True)` + Megatron 反向 $dX$ 通信与 $dW$ GEMM 重叠。
+  - **改造后对账**：单卡总峰值显存 `28 (Static) + 22.8 (SP Act) + 1.0 (Fused CE) + 4.0 (Temp) ≈ 55.8 GB <= 80 GB`，零重计算损失、机内满载 NVLink、跨机极低通信，实测 MFU 可稳稳拉升至 **48%–54%**！
 
 </details>

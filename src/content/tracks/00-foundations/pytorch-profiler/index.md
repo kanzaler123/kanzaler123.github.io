@@ -45,6 +45,14 @@ print(f"5 步逐元素算子融合 HBM 流量压缩比: {(2 * 5) / 2:.1f}x")
 2. **算子融合（Operator Fusion）**：把连续几个访存型小算子合成 1 个 GPU Kernel，把多次慢速 HBM 读写压缩为 1 读 1 写。
 3. **图断裂（Graph Break）**：`torch.compile` 遇到数据依赖 `if` 或 `.item()` 时被迫把计算图拦腰切开，导致断裂两侧无法融合。
 
+### 0.4 初学者最易踩中的 3 个认知误区（Myth vs Reality）
+
+| 常见误区（Myth） | 工程真相（Reality） | 踩坑的真实代价 |
+| :--- | :--- | :--- |
+| **误区 1：“`nvidia-smi` 显示 GPU-Util 98%，说明我的模型已经跑满显卡算力了。”** | **完全错误！** `nvidia-smi` 的 `GPU-Util` 只统计采样窗口内“是否至少有 1 个 Kernel 处于活跃状态”，**哪怕全卡 132 个 SM 只有 1 个 SM 在龟速跑低效内存搬运，`GPU-Util` 也能高达 99%！** 真正反映算力/带宽吃满程度的是 Perfetto 空泡率、MFU（Model FLOPs Utilization）与 `ncu` 硬件吞吐计数器。 | 盯着 `GPU-Util 95%` 以为优化到头，实则卡在未融合 Memory-Bound 小算子上，真实 Tensor Core 利用率不足 12%，白白多烧 5 倍 GPU 租赁费。 |
+| **误区 2：“统计 GPU 忙碌时长时，把所有 GPU Kernel 的 `dur` 直接相加除以总时长即可。”** | **多 CUDA Stream 并发执行时直接相加会算出 >100% 的荒谬利用率！** 例如 Compute Stream 与 NCCL Comm Stream 重叠执行，必须先对所有 GPU 事件区间做**时间区间合并（Interval Union / Sweep-Line Merge）**，才能得到真实的 GPU 活跃挂钟时间与准确空泡率！ | 监控脚本报出“GPU 利用率 142%”，掩盖了真实存在的同步空泡，误判通信重叠收益。 |
+| **误区 3：“开着 `torch.profiler(..., with_stack=True)` 录 20 步训练，用它的耗时当正式 Benchmark 结果。”** | **Profiler 自身带有显著的观测扰动（Observer Effect）！** `with_stack=True` 会在每次 CPU 算子发射时抓 Python 调用栈，可能把 CPU 发射延迟放大 2×–4×，把原本健康的程序人为扭曲成 CPU Launch-Bound，且 20 步 Trace JSON 轻易飙到数 GB 卡死 Perfetto。 | 用 Profiler 测出虚假的“优化前后对比数据”，汇报评审现场翻车。铁律：**Profiler 只用于定性/占比定位（`wait=1, warmup=1, active=2`），正式耗时基准一律脱离 Profiler 用独立 `torch.cuda.Event` 测量！** |
+
 ## 1. 为什么必须解决它？（第一性原理与真实痛点）
 
 根据 **阿姆达尔定律（Amdahl's Law）**，如果只优化占总耗时 15% 的模块，就算把它提速到无限快，端到端也只能加速 `1.18×`。没有时间线剖析工具盲目改代码，几乎注定白费力气。在单卡 PyTorch Eager 模式下，绝大多数低利用率问题都逃不出三大真实痛点：
@@ -124,6 +132,108 @@ torch.cuda.memory._record_memory_history(enabled=None)
 ```
 
 把生成的 `mem_snapshot.pickle` 拖进官方离线网页工具 **[pytorch.org/memory_viz](https://pytorch.org/memory_viz)**（数据纯浏览器本地解析不上传），即可看到横轴为时间、纵轴为显存地址的彩色“显存瀑布图”，悬停任意色块即可直接看到对应的精确 Python 代码行号与张量大小，瞬时尖峰和未释放泄漏一览无余。
+
+### 2.5 全过程手算与逐帧推演（Worked Trace & Fusion Walkthrough）
+
+#### 演练 A：多流重叠 Chrome Trace 的精确区间合并与瓶颈归类手算
+假设从 `torch.profiler` 导出的一个单 Step Trace（总窗口 $t \in [1000, 3000]\ \mu\text{s}$，`total_span_us = 2000 µs`）包含以下 6 条 `ph == "X"` 事件：
+1. `[GPU Compute Stream 7]` `gemm_qkv`：`[1000, 1400]`（`dur = 400 µs`）
+2. `[GPU Comm Stream 12]` `ncclAllReduce`：`[1250, 1750]`（`dur = 500 µs`，与 `gemm_qkv` 重叠 `150 µs`！）
+3. `[CPU Main Thread]` `aten::item`：`[1750, 2250]`（`dur = 500 µs`，强行等待 D2H 标量同步！）
+4. `[GPU Compute Stream 7]` `fused_swiglu`：`[2260, 2460]`（`dur = 200 µs`）
+5. `[GPU Compute Stream 7]` `gemm_down`：`[2600, 3000]`（`dur = 400 µs`）
+
+**逐步手算核验**：
+- **Step 1（错误直加陷阱）**：直接把 4 个 GPU 事件耗时相加得 $400 + 500 + 200 + 400 = 1500\ \mu\text{s}$（误算 GPU 利用率为 `75.0%`），重复计入了 `[1250, 1400]` 的 150 µs 重叠区！
+- **Step 2（正确区间合并 Merge Intervals）**：
+  - 按 `start` 排序：`[1000, 1400], [1250, 1750], [2260, 2460], [2600, 3000]`；
+  - 合并前两段交叠区得 `[1000, 1750]`（长度 `750 µs`），后两段互不交叠分别为 `200 µs` 与 `400 µs`；
+  - **真实 GPU 活跃总时长**：`gpu_active_us = 750 + 200 + 400 = 1350 µs`；
+  - **真实 GPU 利用率**：`1350 / 2000 = 67.5%`；**发射/同步总空泡**：`launch_bubble_us = 650 µs`（占比 `32.5%`）。
+- **Step 3（同步停顿归类）**：检测 `aten::item` 同步停顿 `500 µs`，占总时间窗 `500 / 2000 = 25.0% >= 20%` → 自动诊断为 **`sync_stalled`（同步停顿主导）**！消灭这一句 `.item()` 后，GPU 活跃占比将立涨至 `1350 / 1500 = 90.0%`！
+
+#### 演练 B：不同张量规模下算子融合与 Launch 税的定量拐点手算
+设 GPU 有效 HBM 带宽 $\text{BW} = 1000\text{ GB/s} = 10^6\text{ Bytes}/\mu\text{s}$，单次 Kernel 发射开销 $t_{\text{launch}} = 15\ \mu\text{s}$，连续 $K = 5$ 个逐点算子融合为 1 个 Kernel：
+- **场景 1（小张量 Decode 阶段，$N = 256\text{ KiB} \approx 2.62 \times 10^5\text{ B}$）**：
+  - Eager：`2 * 5 * 0.262 µs + 5 * 15 µs = 2.62 + 75.0 = 77.62 µs`（**96.6% 时间全是 CPU 发射税！**）
+  - Fused：`2 * 0.262 µs + 15 µs = 0.52 + 15.0 = 15.52 µs` → 提速 **`5.00×`**（主要由**削减 Launch 次数**贡献，而非 HBM 带宽！）
+- **场景 2（大张量 Prefill/训练阶段，$N = 128\text{ MiB} \approx 1.342 \times 10^8\text{ B}$）**：
+  - Eager：`2 * 5 * 134.2 µs + 75 µs = 1342 + 75 = 1417 µs`（**94.7% 时间全是 HBM 读写！**）
+  - Fused：`2 * 134.2 µs + 15 µs = 268.4 + 15 = 283.4 µs` → 提速 **`5.00×`**（主要由**消灭 $4\times 2N$ 次 HBM 搬运**贡献！）
+
+### 2.6 性能剖析工具选型决策树与分层定位矩阵
+
+```mermaid
+flowchart TD
+    S["发现模型训练或推理吞吐低于预期 / 突然 OOM"] --> Q1{"是否发生 CUDA OOM<br/>或显存周期性爬升?"}
+    Q1 -->|"是"| M1["PyTorch Memory Snapshot<br/>(_record_memory_history + memory_viz)<br/>定位瞬时尖峰与泄漏引用行号"]
+    Q1 -->|"否 (性能慢)"| Q2{"需要看 Python 代码行号映射<br/>还是跨进程/NCCL/内核细节?"}
+    Q2 -->|"先查 Python 算子级热点<br/>(.item / DataLoader / 碎核)"| P1["Layer 1: torch.profiler + Perfetto UI<br/>(schedule wait=1, warmup=1, active=2)<br/>3 分钟识别四象限宏观瓶颈"]
+    P1 -->|"发现大量未融合小算子或空泡"| P2["开启 torch.compile + TORCH_LOGS<br/>(graph_breaks / recompiles / output_code)"]
+    P1 -->|"发现多卡 NCCL 阻塞或 OS/CPU 抖动"| P3["Layer 2: NVIDIA Nsight Systems (nsys)<br/>零 Python 失真全局系统与多流时间线"]
+    Q2 -->|"跨进程 / 多卡 / C++ 扩展宏观调度"| P3
+    Q2 -->|"已锁定单个热点 GPU Kernel<br/>想逼近硬件 90%+ 峰值"| P4["Layer 3: NVIDIA Nsight Compute (ncu)<br/>精确采集 Roofline / Occupancy / Warp Stall / Bank Conflict"]
+```
+
+| 剖析工具 | 剖析粒度 | 观测开销（失真度） | 最擅长抓捕的真凶 | 不擅长的盲区 |
+| :--- | :--- | :---: | :--- | :--- |
+| **`torch.profiler` + Perfetto** | Python 栈 → ATen → GPU Kernel | 中（`with_stack=True` 较高） | `.item()` 同步、DataLoader 卡顿、未融合碎核、Python Launch 空泡 | 多机 NCCL 底层细节、单 Kernel 内部寄存器/L1/Bank 冲突 |
+| **PyTorch Memory Snapshot** | 单次 `cudaMalloc`/Allocator 分配与释放 | 极低（仅录元信息） | 瞬时 `logits` 显存尖峰、梯度图未 `detach` 泄漏、缓存碎片 | 无法反映计算耗时与 Kernel 调度 |
+| **Nsight Systems (`nsys`)** | OS 线程 + CUDA API + 多流 + NCCL + NVTX | **极低（生产级）** | 多卡通信重叠率、PCIe/NVLink 争抢、CUDA Graph 回放缝隙 | 看不到单 Kernel 内部 Warp 指令停顿原因 |
+| **Nsight Compute (`ncu`)** | 单个 GPU Kernel 硬件微架构计数器 | 极高（重放 Kernel 数十次） | 显存合并度、SMEM Bank Conflict、Tensor Core 利用率、Register Spilling | 无法看全局多算子时间线与 Python 发射空泡 |
+
+### 2.7 真实生产事故现场与排障诊断手册（War Stories & Debugging Playbook）
+
+#### 事故一：每步打印一次 `loss.item()` 与梯度范数监控，把 8 卡训练吞吐悄悄拖慢 38%
+- **事故现象与监控特征**：
+  - 训练脚本逻辑正确、Batch Size 饱满，但 Perfetto 时间线上每个 Step 的末尾和反向传播中间出现两道长达 `12 ms` 的惨白 GPU 空窗，前方的 CPU 线程被一根长长的 `aten::_local_scalar_dense → cudaStreamSynchronize` 柱子死死钉住。
+- **底层根因传导链**：
+  - 开发者在训练循环里每步都写了 `if math.isnan(loss.item()): ...` 和 `wandb.log({"grad_norm": norm.item()})`。
+  - `.item()` 强行阻断了 CPU 原本领先 GPU 的异步发射队列（Async Command Queue），迫使 CPU 停下来傻等 GPU 把此前排队的全部数百个 Kernel 算完、再通过 PCIe 传回这 4 个字节标量后，CPU 才能开始发射下一步的 DataLoader 和前向 Kernel——GPU 在同步结束后重新陷入空窗等待 CPU 填满队列！
+- **一线诊断命令与核验指标**：
+  ```bash
+  # 1. 导出 2 步 Trace 并用本节 Kata 脚本直接扫描 sync_stalls
+  python -c "import json; d=json.load(open('trace_transformer.json')); print([e['name'] for e in d['traceEvents'] if 'Synchronize' in e.get('name','') or 'item' in e.get('name','')][:15])"
+  # 2. 用 torch.cuda.set_sync_debug_mode('warn') 在开发期把一切隐式 GPU->CPU 同步直接告警抓现行！
+  python -c "import torch; torch.cuda.set_sync_debug_mode('warn'); x=torch.randn(4, device='cuda'); _=x.sum().item()"
+  ```
+- **生产级修复方案与防回归门禁**：
+  1. 在训练热循环内严格禁止每步 `.item()`：仅在每隔 `N=50~100` 步的日志步将异步累计的 0-D GPU Tensor `running_loss += loss.detach()` 一次性拷回 CPU；
+  2. NaN 检查改用 GPU 端非阻塞 `torch.isfinite(loss)` 结合 `GradScaler` 或异步检查步；
+  3. **CI 门禁**：在单步测试中使用 `torch.cuda.set_sync_debug_mode("error")` 验证前向+反向+优化器步零意外同步！
+
+#### 事故二：PyTorch 默认循环 `AdamW` 在 Perfetto 里爆出 600 个碎小 Kernel，导致小 Batch 吞吐翻倍受阻
+- **事故现象与监控特征**：
+  - 抓取 7B LoRA 或中小 Transformer 训练 Trace，发现 Forward + Backward 一共只占 55% 时间，而 `optimizer.step()` 竟然吃掉了 **45% 的挂钟时间**！放大 Perfetto 发现 `optimizer.step()` 区域密密麻麻排着 600 多个宽仅 `3 µs` 的独立 `elementwise_kernel`，中间全是 `15 µs` 宽的白色 CPU 发射缝隙！
+- **底层根因传导链**：
+  - 旧版或默认配置的 `torch.optim.AdamW(params)` 对模型里每一个独立参数张量（`weight`、`bias`、`norm` 共几百个）各自在 Python `for p in group["params"]:` 里逐个发射一连串小 Kernel（更新 `exp_avg`、`exp_avg_sq`、`p.data`），CPU 发射税彻底淹没实际计算！
+- **一线诊断命令与核验指标**：
+  ```bash
+  # 检查 Profiler 表格中 Optimizer.step 占比与 Kernel 发射总数
+  python -c "import inspect, torch; print(inspect.signature(torch.optim.AdamW))"
+  ```
+- **生产级修复方案与防回归门禁**：
+  1. 将优化器一行升级为 **`torch.optim.AdamW(model.parameters(), lr=1e-4, fused=True)`**（单融合 Multi-Tensor Kernel 一次性更新全组参数，把 600+ 次 Kernel 发射压缩到数次，Optimizer 耗时通常暴降 **5×–10×**！）；若设备/配置不支持 `fused=True`，次选 `foreach=True`；
+  2. 配合 `optimizer.zero_grad(set_to_none=True)` 消灭额外的清零 `memset` 写流量。
+
+#### 事故三：Step 末尾显存仅占 55%，却在第 2 步前向尾部神秘触发 `CUDA OOM`
+- **事故现象与监控特征**：
+  - 24 GB 显存卡微调 Qwen-1.5B（`seq_len=4096, vocab=151936`）。日志在每个 Step 结束打印 `allocated = 13.2 GB / 24 GB`，可只要把 `batch_size` 从 1 提到 2 立刻在 `loss = F.cross_entropy(logits, labels)` 处爆出 `CUDA out of memory: Tried to allocate 4.53 GiB`。
+- **底层根因传导链**：
+  - 大词表输出头一次性物化了 FP32 `logits` `[B=2, T=4096, V=151936]` $= 2 \times 4096 \times 151936 \times 4\text{ B} = \mathbf{4.98\text{ GB}}$，紧接着 `F.cross_entropy` 内部还要再分配一份等大 `4.98 GB` 的 `log_softmax` 中间缓冲，瞬间叠加 **~10 GB 瞬时尖峰**打爆显存！但由于它很快在 `backward` 后释放，在 Step 末尾打点监控根本抓不到！
+- **一线诊断命令与核验指标**：
+  ```python
+  # 录制显存历史快照，即使 OOM 崩溃也会在 except 块里完整保留崩溃前一微秒的现场！
+  torch.cuda.memory._record_memory_history(max_entries=100_000)
+  try:
+      run_training_step()
+  except torch.cuda.OutOfMemoryError:
+      torch.cuda.memory._dump_snapshot("oom_crash.pickle")
+      raise
+  ```
+- **生产级修复方案与防回归门禁**：
+  1. 用 `pytorch.org/memory_viz` 打开 `oom_crash.pickle`，一眼锁定 `lm_head` / `cross_entropy` 处的红色巨型尖峰；
+  2. 替换为分块 **Fused Linear Cross-Entropy（如 `Liger-Kernel`，详见 [`blackwell-cute-fp4`](/notes/04-ai-infra-advanced/blackwell-cute-fp4/)）**，把 10 GB 瞬时尖峰压到 `< 600 MB`；同时在外部碎片明显时配置 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`！
 
 ## 3. 工程实战与最小可运行代码
 
@@ -334,7 +444,12 @@ if __name__ == "__main__":
 - **预期观察**：无断裂时 5+ 个 Eager Kernel 被融合成 1–2 个 Triton Kernel，提速 `2.5×–4.5×`；注入 `if h.sum() > 0:` 后 `TORCH_LOGS` 明确报告图断裂且不仅失去融合收益，还多了 CPU-GPU 同步；改用 `torch.where` 后重新恢复单图融合。
 - **常见踩坑**：在 Windows 原生 Python 中直接跑 Inductor 会提示缺少 `triton` 后端，务必在 WSL2 Ubuntu 中完成 Triton 代码生成观察。
 
-## 7. 过关自检题（含折叠参考要点）
+### 6.2 生产级进阶改造挑战（Stretch Challenges）
+1. **挑战 1（真实 Trace JSON 端到端管道）**：把 Lab 1 导出的真实 `trace_transformer.json` 喂给你在 `./labs/exercise.py` 实现的 `analyze_trace_timeline()` 与 `detect_sync_stalls()`，对比开启 `AdamW(fused=True)` 前后的空泡率变化！
+2. **挑战 2（`set_sync_debug_mode` 零同步回归测试）**：给训练单步编写一条 pytest 门禁，在 `torch.cuda.set_sync_debug_mode("error")` 上下文下执行完整 Forward + Backward + `AdamW(fused=True)`，确保代码库日后无人能偷偷合入 `.item()` 同步回归。
+3. **挑战 3（CUDA Graph 共享显存池复现）**：手动用 `torch.cuda.CUDAGraph()` 与 `torch.cuda.graph_pool_handle()` 为 `B=1, 2, 4, 8` 四个档位按从大到小倒序录制推理图，实测开启共享显存池 vs 独立录制 4 份 Graph 的峰值显存差异！
+
+## 7. 大厂面试与系统设计闭卷自检题（含折叠参考要点）
 
 1. **如何通过设置环境变量看到 `torch.compile`（TorchInductor）在底层自动生成的 Triton Kernel 代码以及所有图断裂（Graph Break）位置？**
 
@@ -390,5 +505,41 @@ if __name__ == "__main__":
 
 - 逐元素与归约算子的算术强度（FLOPs / Byte）极低，远低于现代 GPU 的 Roofline 算力-带宽拐点（例如 RTX 4090 FP16 拐点超过 `160–320 FLOPs/Byte`），它们 100% 处于 **Memory-Bandwidth-Bound（显存带宽受限）** 区间，真正决定耗时的不是乘法和激活运算，而是 **HBM 显存读写字节数**。
 - 算子融合虽然没有减少一次浮点运算，但把原本 5 轮“HBM 读 → 算 → HBM 写”（共 `10N` 字节 HBM 流量）压缩成了 1 轮“HBM 读 → 在极速片上寄存器/SRAM 里连续算完 5 步 → HBM 写”（仅 `2N` 字节 HBM 流量），外加省掉 4 次内核启动开销，因此能直接兑现接近显存流量缩减倍率的 3×–5× 端到端提速。
+
+</details>
+
+6. **【现场定量速算】一段 `2000 µs` 的多流 Perfetto Trace 中，Compute Stream 有 2 个 Kernel 分别占 `[0, 600]` 与 `[1200, 1800]`，Comm Stream 有 1 个 NCCL Kernel 占 `[400, 1000]`，同时主线程在 `[1000, 1200]` 发生一次 `cudaStreamSynchronize`。① 直接把 GPU 耗时相加为什么错？② 真实 GPU 活跃时长、利用率与空泡率各是多少？**
+
+<details>
+<summary>参考思路与定量推导</summary>
+
+- **① 直接相加的错误**：Compute 与 Comm 两个 Stream 在 `[400, 600]` 存在 `200 µs` 并发重叠；直接相加得到 $600 + 600 + 600 = 1800\ \mu\text{s}$（误算利用率 90%），当多流重叠更密集时甚至会算出 **>100%** 的荒谬数字。
+- **② 精确区间合并推导**：
+  - 合并 `[0, 600]` 与 `[400, 1000]` → `[0, 1000]`（长度 `1000 µs`）；
+  - 第二段 `[1200, 1800]`（长度 `600 µs`）；
+  - **真实 GPU 活跃时长**：$1000 + 600 = \mathbf{1600\ \mu\text{s}}$；
+  - **真实 GPU 利用率**：$1600 / 2000 = \mathbf{80.0\%}$；
+  - **总空泡时长与占比**：$2000 - 1600 = \mathbf{400\ \mu\text{s}}$（**20.0%**），其中 `[1000, 1200]` 的 `200 µs` 由显式同步停顿直接造成，`[1800, 2000]` 的 `200 µs` 为尾端空泡。
+
+</details>
+
+7. **【大厂 Staff 级连环追问链】主问：线上 8 卡大模型训练任务 MFU 只有 22%（同行同硬件可达 48%），请给出你从零开始系统化排查、定位并优化到 45%+ 的完整方法论与工具链路。**
+
+<details>
+<summary>完整 Staff 级主答 + 3 轮递进深挖追问</summary>
+
+- **主问系统化排障三层漏斗**：
+  1. **Step 1（宏观定量对账）**：先核实 MFU 计算公式（$6ND / (T_{\text{step}} \cdot \text{Peak TFLOPS})$）与数据吞吐基线，排除 Batch Size 过小或大量 Padding 造成的有效 Token 浪费（见 [`data-pipeline-stability`](/notes/04-ai-infra-advanced/data-pipeline-stability/)）。
+  2. **Step 2（`torch.profiler` + `nsys` 抓时间线四象限）**：用 `schedule(wait=2, warmup=2, active=2)` 抓 2 步，把总 Step 墙钟时间拆成 4 块占比：**① Data/H2D 停顿、② CPU Launch/Sync 空泡、③ 未被计算掩盖的裸露 NCCL 通信时间、④ GPU 实际计算时间（GEMM/Attention vs 逐点碎核）**。按占比最大项（阿姆达尔定律）逐一击破！
+  3. **Step 3（`ncu` 单核下钻）**：等空泡、通信暴露与碎核全部消除后，再针对耗时 Top-3 Kernel 跑 `ncu` 检查 Tensor Core 命中率、L2/HBM 带宽、Shared Memory Bank Conflict 与 Occupancy。
+
+- **追问 1：如果在 `nsys` 里看到 GPU Stream 中间有大批 50ms 的大空窗，而此时 CPU 线程显示在等 `DataLoader.__next__`，你怎么区分是磁盘 I/O 慢、Tokenizer CPU 算力不够，还是 H2D 拷贝阻塞？**
+  - **要点**：三项直接证据分离：① 看 `iostat -xz 1` 磁盘读取延迟与带宽是否打满（判磁盘 I/O）；② 用 `py-spy top --pid <worker_pid>` 看 DataLoader 子进程是否 100% 卡在分词/解压/Python 序列化（判 CPU 预处理瓶颈，解决：离线预分词为连续 `mmap` `.bin` 切片 + 增 `num_workers`）；③ 在 `nsys` CUDA API 轨看 `cudaMemcpyAsync` 是否退化为同步 `cudaMemcpy`（判忘记开 `pin_memory=True` 与 `.to(device, non_blocking=True)`）。
+
+- **追问 2：如果 `torch.profiler` 显示 `Memory-Bound` 逐点小算子占 30% 耗时，你上了 `torch.compile`，结果编译完不仅没提速反而慢了 10%，怎么在 5 分钟内定位真凶？**
+  - **要点**：立即跑两条命令：① `TORCH_LOGS="graph_breaks,recompiles"` 查是否藏着隐形 Graph Break（如 `.item()`、`print`）把图撕碎，或变长序列触发 8 次重编译直接 `fallback to eager`；② `TORCH_LOGS="ddp_graphs"` / `nsys` 核对是否因全局整图编译破坏了 FSDP/DDP 的通信预取重叠，若破坏则立刻改为 **Regional Compilation（逐 `TransformerBlock` 开 `fullgraph=True`）**！
+
+- **追问 3：你给 20 个离散 Batch 档位录制了 CUDA Graph 消灭了 Decode 空泡，结果服务启动后显存暴涨 18 GB 直接 OOM 了，问题出在哪？SGLang / vLLM 是怎么做到 20 个档位只占 1 份显存的？**
+  - **要点**：每个独立录制的 CUDA Graph 默认绑定各自私有的临时显存池，20 个档位重复锁定了 20 份中间激活缓冲！工业解法（见 SGLang `CudaGraphRunner`）：**① 严格按 Batch 档位从大到小倒序录制；② 首个最大档位创建全局唯一的 `pool = torch.cuda.graph_pool_handle()`，后续全部 19 个档位录制时显式传入同一个 `pool`**——因为同一时刻只会回放其中一个档位的 Graph，底层物理显存得以 100% 复用，额外显存开销瞬间压回单份最大档位！
 
 </details>

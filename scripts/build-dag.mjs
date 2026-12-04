@@ -162,6 +162,61 @@ const WIDGET_REGISTRY = {
     title: 'Agentic GRPO 多轮轨迹与 Observation loss_mask 诊断器',
     subtitle: '一键注入 Off-by-1 移位错位与漏掩码 Bug，直观定位策略梯度污染 Token',
   },
+  'agent-security-redteam': {
+    id: 'camel-security-sim',
+    title: 'CaMeL 能力污点传播与 MCP Schema Pinning 攻防沙盘',
+    subtitle: '实时演练间接提示词注入、能力交集传播、Markdown 泄密阻断与 MCP Rug Pull SHA-256 验签',
+  },
+  'tool-gateway': {
+    id: 'camel-security-sim',
+    title: 'Tool Gateway 确定性策略门禁与污点拦截沙盘',
+    subtitle: '验证控制面污点拦截、读者白名单机密性校验与工具 Schema 漂移熔断机制',
+  },
+  'blackwell-cute-fp4': {
+    id: 'nvfp4-quant-sim',
+    title: 'Blackwell CuTe Swizzle 与 NVFP4 / MXFP4 微缩放量化实验室',
+    subtitle: '交互切换 XOR Swizzle 消灭 Bank Conflict，注入离群值实测 Per-Tensor/MXFP4/NVFP4 信噪比',
+  },
+  'edge-llamacpp-gguf': {
+    id: 'nvfp4-quant-sim',
+    title: '4-bit 块级微缩放量化误差与显存位宽实验室',
+    subtitle: '直观对比不同块大小与缩放格式对离群值量化误差（SQNR）及模型显存账本的影响',
+  },
+  'data-pipeline-stability': {
+    id: 'seq-packing-sim',
+    title: 'Sequence Packing 块对角因果掩码与 MFU 吞吐仿真器',
+    subtitle: '对比朴素 Padding 与 FFD Packing 利用率，直观揭示全局掩码跨文档泄露 vs 块对角隔离',
+  },
+  'microvm-warmpool': {
+    id: 'warmpool-sandbox-sim',
+    title: 'Firecracker / 容器沙箱预热暖池与多租户隔离架构仿真器',
+    subtitle: '调节到达 QPS 与暖池水位，实时权衡 P95 获取延迟、冷启回退率、闲置内存与隔离纵深',
+  },
+  'container-sandbox': {
+    id: 'warmpool-sandbox-sim',
+    title: '容器加固、gVisor 与 Firecracker 隔离纵深与暖池仿真器',
+    subtitle: '横向演练 Fork Bomb / OOM / 内核 CVE / SSRF 攻击面与不同沙箱冷启动性能边界',
+  },
+  'codeact-agent-paradigm': {
+    id: 'codeact-vs-json-sim',
+    title: 'CodeAct 代码行动 vs 多轮 JSON Tool Calling 轮次与账本模拟器',
+    subtitle: '对比复杂数据清洗任务下的 LLM 往返轮次、二次方 Token 成本、墙钟延迟与 AST 白名单拦截',
+  },
+  'structured-tool-call': {
+    id: 'codeact-vs-json-sim',
+    title: '多轮 JSON 工具调用二次方成本与 CodeAct 范式对比器',
+    subtitle: '定量拆解工具调用轮次膨胀对输入 Token 账本与延迟的冲击，定位范式切换拐点',
+  },
+  'kv-cache-phases': {
+    id: 'cascade-gqa-sim',
+    title: 'MHA / GQA / MLA 显存压缩与 FlashInfer Cascade 带宽模拟器',
+    subtitle: '自由切换主流模型、并发与共享前缀，核对显存红线并观测 Cascade Attention 的 B× 带宽节省',
+  },
+  'vllm-sglang-lab': {
+    id: 'cascade-gqa-sim',
+    title: '推理引擎 KV 容量规划与共享前缀带宽节省模拟器',
+    subtitle: '结合单卡 HBM 容量与 GQA/MLA 压缩比，定量测算最大并发上限与共享前缀收益',
+  },
 };
 
 function extractFirstHeading(markdown) {

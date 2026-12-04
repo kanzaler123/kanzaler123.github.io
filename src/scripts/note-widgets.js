@@ -1,5 +1,9 @@
 /* Zero-dependency Interactive Teaching Simulators for AI x Agent Infra Study Studio */
-import { mountExtraWidget } from './widgets-extra.js';
+let extraWidgetModPromise = null;
+function loadExtraWidgetMod() {
+  if (!extraWidgetModPromise) extraWidgetModPromise = import('./widgets-extra.js');
+  return extraWidgetModPromise;
+}
 
 function esc(s) {
   return String(s ?? '')
@@ -17,7 +21,10 @@ export function mountNodeWidget(container, widgetMeta, nodeId) {
   if (id === 'kv-paged-simulator') return mountKvPagedWidget(container, widgetMeta, nodeId);
   if (id === 'continuous-batching-sim') return mountContinuousBatchingWidget(container, widgetMeta);
   if (id === 'agent-runtime-sim') return mountAgentRuntimeWidget(container, widgetMeta, nodeId);
-  return mountExtraWidget(container, widgetMeta, nodeId);
+  return loadExtraWidgetMod().then((mod) => {
+    if (!container.isConnected) return;
+    return mod.mountExtraWidget(container, widgetMeta, nodeId);
+  });
 }
 
 /* ============================================================================

@@ -7,16 +7,16 @@ order: 1
 
 ## Lab · 最小 LLM 训练与采样闭环 (`mini-llm-train-gen`)
 
-- **硬件适配**：Tier 0（PyTorch CPU 运行，完全自包含、零外部数据集或权重下载，全部 5 项单测约 1~3 秒跑完）。
+- **硬件适配**：Tier 0（PyTorch CPU 运行，完全自包含、零外部数据集或权重下载，含现代模型的集成验收）。
 - **红灯驱动流程**：
-  1. 先运行 `python scripts/run-labs.py --node mini-llm-train-gen --no-record`，确认 5 项单测处于 `[TODO]` 红灯状态。
-  2. 编辑 `./exercise.py`（紧凑模型骨架 `TinyCausalLM` 已为你备好），实现 5 个训练与采样核心函数。
-  3. 运行 `python scripts/run-labs.py --node mini-llm-train-gen` 验收 5/5 绿灯。
+  1. 先运行 `python scripts/run-labs.py --node mini-llm-train-gen --no-record`，确认 6 项单测处于 `[TODO]` 红灯状态。
+  2. 编辑 `./exercise.py`（紧凑模型骨架 `TinyCausalLM` 已为你备好），实现 6 个训练与采样核心函数。
+  3. 运行 `python scripts/run-labs.py --node mini-llm-train-gen` 验收 6/6 绿灯。
   4. 运行故障注入演练 `python scripts/run-labs.py --node mini-llm-train-gen --mode bugs --no-record`。
 
 ## Kata 任务清单
 
-在 `exercise.py` 中实现以下 5 个函数：
+在 `exercise.py` 中实现以下 6 个函数：
 
 1. `cosine_lr_schedule(step, max_lr, min_lr, warmup_steps, max_steps)`：
    - `warmup_steps > 0` 且 `step < warmup_steps`：`max_lr * (step / warmup_steps)`；
@@ -29,6 +29,8 @@ order: 1
    - 依次应用 `logits / temperature` → Top-k 过滤 → Top-p 核过滤 → `torch.multinomial(..., generator=generator)`。
 4. `train_mini_lm(...)`：构建字符词表，构造右移 1 位的 `(x, y)` 批次，使用参数分组 AdamW + Cosine LR + `clip_grad_norm_` 训练 `TinyCausalLM`，返回包含 `model, stoi, itos, loss_history, initial_loss, final_loss` 的字典。
 5. `generate_text(...)`：在 `torch.inference_mode()` 下自回归续写 `max_new_tokens` 个字符，每步自动将上下文裁剪到 `model.block_size` 以内。
+
+6. `train_bpe_lm(...)`：用前两课组件完成按文档切分、仅在训练文本学习 BPE、训练、计算按词元加权的验证损失及贪心续写。接口和返回字段见[主讲义的收官练习](../index.md)。运行学习者模式前请先完成 BPE 和现代 Transformer 的练习。
 
 ## 渐进提示（卡壳时逐层展开）
 
@@ -244,6 +246,12 @@ def generate_text(
     """
     # TODO(Kata): Crop context to model.block_size, call sample_next_token iteratively, decode string
     raise NotImplementedError("Implement generate_text in exercise.py")
+
+
+def train_bpe_lm(tokenizer, model_type, train_text, valid_text, prompt, *,
+                 steps=30, seq_len=12, max_new_tokens=6):
+    """Fit BPE on train_text, train model_type, score valid_text, then decode a continuation."""
+    raise NotImplementedError("Complete the BPE and modern Transformer capstone")
 ```
 
 ## `test_correctness.py`
@@ -344,6 +352,39 @@ class TestMiniLLMTrainGen(unittest.TestCase):
             res["model"], res["stoi"], res["itos"], prompt="red blue ", max_new_tokens=12, temperature=0.0
         )
         self.assertTrue(out.startswith("red blue green"))
+
+    def test_bpe_and_modern_transformer_end_to_end(self) -> None:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+        try:
+            module = target.__name__
+            stage = "00b-llm-from-scratch"
+            bpe = importlib.import_module(f"{stage}.bpe-tokenizer.labs.{module}").ByteLevelBPE
+            lm = importlib.import_module(f"{stage}.modern-transformer.labs.{module}").ModernTransformerLM
+        finally:
+            sys.path.pop(0)
+        train = "red green blue red green blue. " * 12
+        valid = "blue green red. 一个新句子"
+        tok = bpe()
+        torch.manual_seed(17)
+        res = target.train_bpe_lm(tok, lm, train, valid, "red green blue. red green blue.",
+                                  steps=40, seq_len=8, max_new_tokens=10)
+        reference = bpe()
+        reference.train(train, vocab_size=264)
+        self.assertEqual(tok.merges, reference.merges)
+        self.assertIsInstance(res["model"], lm)
+        self.assertLess(sum(res["train_losses"][-5:]), sum(res["train_losses"][:5]))
+        prefix = tok.encode("red green blue. red green blue.")
+        self.assertEqual(res["generated_ids"][:len(prefix)], prefix)
+        self.assertEqual(len(res["generated_ids"]), len(prefix) + 10)
+        self.assertEqual(tok.decode(res["generated_ids"]), res["text"])
+        ids = torch.tensor(tok.encode(valid))
+        with torch.no_grad():
+            nll = 0.0
+            for i in range(len(ids) - 1):
+                context = ids[i - i % 8:i + 1].unsqueeze(0)
+                probs = res["model"](context)[0, -1].log_softmax(-1)
+                nll -= probs[ids[i + 1]].item()
+        self.assertAlmostEqual(res["validation_loss"], nll / (len(ids) - 1), places=4)
 
     def test_generate_text_crops_beyond_block_size(self) -> None:
         corpus = "abcde " * 20
@@ -723,6 +764,45 @@ def generate_text(
             tokens.append(next_id)
 
     return "".join(itos[i] for i in tokens)
+
+
+def train_bpe_lm(tokenizer, model_type, train_text, valid_text, prompt, *,
+                 steps=30, seq_len=12, max_new_tokens=6):
+    """Train and evaluate a small causal LM using the preceding lessons' components."""
+    if steps < 1 or seq_len < 1 or max_new_tokens < 0:
+        raise ValueError("Invalid training or generation length")
+    tokenizer.train(train_text, vocab_size=264)
+    train_ids = torch.tensor(tokenizer.encode(train_text), dtype=torch.long)
+    valid_ids = torch.tensor(tokenizer.encode(valid_text), dtype=torch.long)
+    generated = tokenizer.encode(prompt)
+    if len(train_ids) <= seq_len or len(valid_ids) < 2 or not generated:
+        raise ValueError("Need a training window, a validation target, and a prompt")
+    model = model_type(vocab_size=len(tokenizer.vocab), d_model=24, n_layers=1,
+                       n_heads=4, n_kv_heads=2, max_seq_len=seq_len)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.005)
+    losses = []
+    for _ in range(steps):
+        starts = torch.randint(len(train_ids) - seq_len, (4,))
+        indices = starts[:, None] + torch.arange(seq_len)
+        logits = model(train_ids[indices])
+        loss = F.cross_entropy(logits.flatten(0, 1), train_ids[indices + 1].flatten())
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+        losses.append(loss.item())
+
+    model.eval()
+    with torch.inference_mode():
+        total_nll = 0.0
+        for start in range(0, len(valid_ids) - 1, seq_len):
+            window = valid_ids[start:start + seq_len + 1]
+            logits = model(window[:-1].unsqueeze(0))[0]
+            total_nll += F.cross_entropy(logits, window[1:], reduction="sum").item()
+        for _ in range(max_new_tokens):
+            context = torch.tensor(generated[-seq_len:]).unsqueeze(0)
+            generated.append(sample_next_token(model(context)[0, -1], temperature=0.0))
+    return {"model": model, "train_losses": losses, "validation_loss": total_nll / (len(valid_ids) - 1),
+            "generated_ids": generated, "text": tokenizer.decode(generated)}
 ```
 
 </details>

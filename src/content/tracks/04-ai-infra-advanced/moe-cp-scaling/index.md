@@ -44,6 +44,16 @@ print(f"MoE B_global={B_global} -> 单专家期望仅 {b_expert:.1f} tok，但 {
   2. **Aux-Free Load Balancing**：仅用动态偏置 $b_i$ 调节选专家排序而不碰加权权重，零梯度副作用解决路由坍塌；
   3. **单专家有效 Batch（$B_{\text{expert}} = B_{\text{global}} K / E$）**：解释了为何 MoE 推理必须靠超大并发 EP 把专家拉回计算受限区。
 
+### 0.4 初学者常见误区（Myth vs Reality）
+
+| 常见误区（Myth） | 工程真相（Reality） |
+| :--- | :--- |
+| **误区 1**：DeepSeek-V3（671B 总参 / 37B 激活）每次推理都只读 37B 权重，所以单机小 Batch 也能跑飞快。 | 只在 `Batch = 1` 时成立！受**优惠券收集者效应**支配，当并发升至 `Batch = 64` 时，每个专家被至少 1 个 Token 命中的概率高达 $1 - (1 - 8/256)^{64} = \mathbf{86.9\%}$——你几乎把整份 **671B 权重全读了一遍**，每个专家却只算 2 个 Token，瞬间撞进极端 Memory-bound 陷阱！ |
+| **误区 2**：做 Ring Attention 只要把长序列均匀切成 $P$ 段分给 $P$ 张卡，每张卡工作量就一样多。 | 在 Causal（因果下三角）掩码下，第 0 段只需算极小的顶角三角（$\frac{1}{P^2}$），第 $P-1$ 段要算底部巨型梯形（$\frac{2P-1}{P^2}$），4 卡偏斜 **$7\times$**、8 卡偏斜 **$15\times$**！必须改用 **ZigZag 首尾对称配对**才能压回严格的 $1.00\times$。 |
+| **误区 3**：DeepSpeed Ulysses 通信量比 Ring Attention 更小，所以在 64 卡长上下文训练里应全面取代 Ring。 | Ulysses 强依赖把序列维转置到 Head 维，因此并行度卡死在 **$P_{\text{cp}} \le n_{\text{kv}}$**！现代 Llama-3 / Qwen 采用 GQA 往往只有 $n_{\text{kv}} = 8$ 个 KV Head，超过 8 卡就会撞墙复制 KV；超 8 卡必须采用 **USP（机内 Ulysses + 机间 ZigZag Ring）**。 |
+| **误区 4**：MoE 用传统 Auxiliary Loss 就能零副作用解决热点专家坍塌。 | Aux Loss 的梯度直接注入主网络并强迫 Router 为了硬件均衡放弃语义最优专家（梯度冲突），系数大伤模型智力、系数小压不住坍塌；**DeepSeek-V3 Aux-Free** 仅调整不进反传的动态选择偏置 $b_i$，实现零梯度干扰的完美均衡。 |
+| **误区 5**：DualPipe 双向流水线几乎消灭了全部通信气泡和流水气泡，是“零代价的免费午餐”。 | DualPipe 要求同一张卡同时运行正反两个对称阶段，显存里必须常驻 **2 份模型权重**（权重显存翻倍），并需 `DeepEP` 划出 ~20 个 SM 专司异步通信与精细调度——只是在 FP8 + 大 EP 摊薄单卡权重后，这一显存代偿变得高度划算。 |
+
 ## 1. 为什么必须解决它？（第一性原理与真实痛点）
 
 当代大模型演进撞上了两堵传统 Dense 3D 并行无法解决的硬墙：
@@ -124,6 +134,67 @@ flowchart LR
 
    - 对 DeepSeek-V3（$E=256, K=8$），$B_{\text{expert}} = B_{\text{global}} / 32$！如果单机 8 卡只服务 $B_{\text{global}} = 128$ 条并发请求，平均到每个专家只有 **$4$ 个 Token**，专家 GEMM 彻底掉入极端 Memory-bound（读一遍权重只算 4 个 Token，算力浪费 97%！）。
    - 要把每个专家推回 FP8 Compute-bound 拐点（$B_{\text{expert}} \ge 128$），全局并发 $B_{\text{global}}$ 必须高达 **$4096+$**！于是生产部署必须结合 **PD 分离 + 超大 Decode EP（如 EP320 = 40 机 × 8 卡，每卡仅存 1 个专家 + 大量共享 KV 池，Attention 走 DP）**，一口气同时解决「大并发 KV 装得下」与「单专家 GEMM 吃得满」两大难题！
+
+### 2.5 端到端手算案例（Worked Numerical Walkthrough）
+
+我们用两笔精准手算，把 **8 卡 128K ZigZag Ring CP** 与 **DeepSeek-V3 671B-A37B 大 EP 推理选型** 的底层数字彻底算清：
+
+#### 案例 A：8 卡 CP 训练 128K 序列（$S = 131{,}072$，Llama-3 GQA-8，$h_{\text{kv}}/h = 1/8$，H100 + 跨机 400G IB）
+1. **Causal 负载偏斜对比**：
+   - **朴素顺序切分**（8 段，第 $k$ 段下三角计算面积 $\propto 2k+1$）：Rank 0 算 $1$ 份、Rank 7 算 $15$ 份 $\Rightarrow$ **最忙/最闲 = $15.0\times$**！前 7 张卡平均超过半数时间空等 Rank 7；
+   - **ZigZag 首尾配对**（切成 $2P = 16$ 段，Rank $r$ 持 $\{r,\, 15-r\}$）：每张卡有效计算面积 $= (2r+1) + (2(15-r)+1) = \mathbf{32}$，8 张卡严格 **$1.00\times$ 绝对均衡**！
+2. **跨机 P2P 通信隐藏校验**：
+   - 每卡本地长度 $S / P_{\text{cp}} = 131072 / 8 = \mathbf{16{,}384\text{ Tokens}}$；
+   - 跨机 400G IB 全隐藏门槛（公式见 4.1 节）：$\frac{h_{\text{kv}}}{h}\cdot\frac{C_{\text{gpu}}}{W_{\text{link}}} = \frac{1}{8} \times \frac{500\text{T}}{45\text{G}} = \mathbf{1{,}389\text{ Tokens/GPU}}$；
+   - 由于 $16{,}384 \gg 1{,}389$（超出门槛 **$11.8\times$**），跨机 Ring P2P 通信被 **100% 隐藏**在 FlashAttention 计算背后！
+
+#### 案例 B：DeepSeek-V3 671B（FP8 权重 ~671 GB，MLA KV $70\text{ KB/tok}$）在 `EP=32` vs `EP=128` 下的 Decode 账本
+设每张 H100 80 GB 扣除激活/CUDA Graph 后可用显存为 `72 GB`，请求平均上下文 `16K`（单条 KV = $16384 \times 70\text{ KB} \approx \mathbf{1.15\text{ GB}}$），每卡常驻 MLA+Shared 热权重约 `~14 GB`：
+- **配置 1：`EP = 32`（4 机 × 8 卡，每卡放 8 个路由专家）**：
+  - 每卡路由专家权重：$657 / 32 \approx 20.5\text{ GB}$ $\Rightarrow$ 剩余 KV 池 = $72 - 14 - 20.5 = \mathbf{37.5\text{ GB/卡}}$；
+  - 单卡最大 16K 并发数 $\approx \lfloor 37.5 / 1.15 \rfloor = 32$ 条 $\Rightarrow$ 全群 $B_{\text{global}} = 32 \times 32 = 1{,}024$ 条；
+  - **单专家有效 Batch**：$B_{\text{expert}} = 1024 \times \frac{8}{256} = \mathbf{32\text{ tok/expert}}$（仍远低于 H100 FP8 计算拐点 ~150–250，专家 GEMM 仍处于 Memory-bound！）。
+- **配置 2：`EP = 128`（16 机 × 8 卡，每卡仅放 2 个路由专家 + 可加冗余热专家）**：
+  - 每卡路由专家权重骤降至 $657 / 128 \approx 5.1\text{ GB}$ $\Rightarrow$ 剩余 KV 池暴涨至 $72 - 14 - 5.1 = \mathbf{52.9\text{ GB/卡}}$；
+  - 单卡最大 16K 并发 $\approx 46$ 条 $\Rightarrow$ 全群 $B_{\text{global}} = 128 \times 46 = \mathbf{5{,}888}$ 条；
+  - **单专家有效 Batch**：$B_{\text{expert}} = 5888 \times \frac{8}{256} = \mathbf{184\text{ tok/expert}}$（成功跨入 FP8 Tensor Core 高效计算区！配合 `DeepEP` IBGDA 亚毫秒通信与双微批乒乓，单卡有效吞吐飙升 $2.5\times\text{–}3.5\times$！）。
+
+### 2.6 CP 与 MoE EP 架构选型决策树及权衡矩阵
+
+```mermaid
+flowchart TD
+    START["超长上下文 / 稀疏 MoE 分布式扩展设计"] --> BRANCH{"当前核心瓶颈是 超长上下文激活 还是 MoE 专家扩展?"}
+    BRANCH -->|"超长上下文 (128K-1M)"| Q1{"CP 并行度 P_cp 是否 <= 模型 KV Head 数 n_kv?"}
+    Q1 -->|"是 (机内 NVLink <= 8 卡)"| ULY["首选 DeepSpeed Ulysses<br/>低通信总量 + 复用标准 FlashAttention"]
+    Q1 -->|"否 (跨机 > n_kv 卡, 如 16-64 卡)"| USP["首选 USP 2D 混合并行<br/>机内 NVLink 跑 Ulysses + 机间 IB 跑 ZigZag Ring"]
+    BRANCH -->|"稀疏 MoE (如 256 专家 Top-8)"| Q2{"当前阶段是 大规模预训练 还是 高并发在线推理?"}
+    Q2 -->|"大规模预训练 (EP32-EP64)"| TRAIN["节点受限路由 (Top-M 节点) + Aux-Free 动态偏置<br/>+ DualPipe 双向隐藏 + DeepEP Normal (SM 隔离)"]
+    Q2 -->|"高并发在线推理"| SERVE["PD 分离 + Attention 走 DP + Decode 超大 EP (EP64-320)<br/>+ DeepEP Low-Latency IBGDA + EPLB 冗余热专家复制"]
+```
+
+| 架构决策轴 | 关键瓶颈痛点 | 标杆破局方案 | 必须付出的工程代偿 |
+| :--- | :--- | :--- | :--- |
+| **CP 负载均衡** | Causal 下三角引发 $7\times\text{–}15\times$ 偏斜 | **ZigZag 首尾对称分块** | 需改写非连续 `pos_idx` 掩码与重排索引 |
+| **MoE 路由坍塌** | 热点专家引发木桶拖尾 + 激活 OOM | **Aux-Free 偏置（训练）+ EPLB 冗余复制（推理）** | 推理需多留少许显存存放高频专家副本 |
+| **跨机 EP `All-to-All`** | 占训练 50% 耗时 / 推理毫秒级抖动 | **DualPipe + DeepEP (Normal / IBGDA LL)** | DualPipe 占 $2\times$ 权重显存；需 NVSHMEM/IBGDA 驱动 |
+| **MLA Decode 带宽** | 解压 128 Head KV 吃爆带宽与显存 | **`FlashMLA` 矩阵吸收（潜向量 MQA）** | 改变标准投影执行顺序，强依赖 Hopper WGMMA |
+
+### 2.7 生产级排障实录（Production War Stories & Debugging Playbook）
+
+#### 事故一：64K 长上下文 8 卡训练打开 Ring CP 后，MFU 竟然比 16K 暴跌 55%！
+- **现场症状**：团队为 70B 模型接入自研 Ring Attention 扩到 64K，单卡显存压了下来没 OOM，但 `nsys` 显示每步等待时间巨长、MFU 从 48% 跌到 21%。
+- **排查根因**：对齐 8 个 Rank 的 Trace 一眼揪出元凶——工程实现采用了**朴素连续切分（Contiguous Split）**，导致 Rank 0 只花了 `4 ms` 就把顶角算完，接着原地傻等 `56 ms` 等 Rank 7 算完巨型底部梯形！
+- **根治方案**：改写切片映射为 **ZigZag 首尾对称配对**（同时补上 `if mask.all(): continue` 跳过纯上三角无效块），8 张卡步时方差从 `15×` 瞬间收敛至 `< 3%`，MFU 立刻回升至 **46.5%**！
+
+#### 事故二：线上 256-专家 MoE 推理在热点话题突发期间，个别机器频繁 OOM 且全局 TPOT 从 25 ms 飙至 110 ms
+- **现场症状**：某 MoE 推理集群采用 `EP=64`（每卡 4 个专家），平时稳如泰山；某天突发热点代码/数学任务流量，某几台特定 GPU 瞬间 OOM 重启，其余 60 张卡 TPOT 同步翻 4 倍。
+- **排查根因**：推理期请求领域高度同质化（全在写 Python 代码），即使训练时开了均衡策略，线上特定领域的专家路由天然高度偏斜——**Top-5% 的“代码专家”吸走了 35% 以上的全群 Token**！导致承载这几个热点专家的 GPU 计算量暴涨 7×、临时激活缓冲撑爆显存，并通过 `Combine All-to-All` 把全部 64 卡拉下水。
+- **根治方案**：落地 DeepSeek 开源的 **EPLB（Expert Parallelism Load Balancer，冗余热点专家动态复制）**：每卡额外预留 1 个冗余专家槽位（例如 256 逻辑专家部署为 320 物理槽位，如 DeepSeek 生产 `EP320`），定期根据线上滑动统计将过载热点专家复制到闲置节点上按负载均衡分流，彻底消灭线上热点 OOM 与长尾！
+
+#### 事故三：单机 8 卡强跑 MoE 中等并发（`B=64`），吞吐远不如预期且 `ncu` 显示 Grouped GEMM 严重 Memory-bound
+- **现场症状**：团队在 1 台 8×H100 上部署一个 235B-A22B MoE（128 专家 Top-8），以为“激活只有 22B，单机 8 卡并发 64 肯定轻松跑进 Compute-bound”，结果实测单卡产出惨淡、`TENSOR_ACTIVE` 不足 15%。
+- **排查根因**：典型的**优惠券收集者陷阱 + 单专家 Batch 稀释**！`B=64` 时 $1 - (1 - 8/128)^{64} = 98.4\%$（几乎 128 个专家全被命中读了一遍完整 235B 权重！），但平均分到每个专家的 Token 只有 $64 \times 8 / 128 = \mathbf{4\text{ Tokens}}$！每专家都在跑极端低效的 `M=4` 矩阵向量乘。
+- **根治方案**：在业务允许条件下将多台 Decode 节点联合组建成 **更大规模 EP 域（如 `EP=32/64`）+ Attention DP**，把单节点并发汇聚放大为全 EP 域的超大 $B_{\text{global}}$，同时用 **DeepGEMM Masked/Contiguous Grouped GEMM** 取代逐专家循环发射，将 `B_expert` 抬升至 `64+`，单卡吞吐立涨 **$2.8\times$**！
 
 ## 3. 工程实战与最小可运行代码
 
@@ -248,6 +319,24 @@ if __name__ == "__main__":
     run_moe_balance_sim()
 ```
 
+**预期定量输出对照表（`zigzag_ring_attn_demo.py` & `moe_auxfree_balance_demo.py`）**：
+
+| 实验项 | 对照方案（缺陷） | 升级方案（标杆） | 预期精确数值结果 |
+| :--- | :--- | :--- | :--- |
+| **4 卡 Causal Ring CP 负载** | Contiguous 顺序切片 | **ZigZag 首尾对称配对** | 最大/最小负载比从 **`~6.8x–7.0x`** 骤降至 **`1.00x`**，与 SDPA 误差 **`< 1e-6`** |
+| **MoE 热点专家均衡 (64 专家)** | 无均衡策略 | **DeepSeek Aux-Free 动态偏置** | 热点过载倍数 `Max/Avg` 从 **`~3.5x–4.5x`** 平滑收敛至 **`~1.05x–1.15x`** |
+| **671B MoE 优惠券效应 (`B=64`)** | 误按激活 37B 估带宽 | 精确概率 $1-(1-8/256)^{64}$ | 实际被触发读取的专家占比高达 **`86.9%` (222/256)**，单专家仅 **`2.0 tok`** |
+
+**MoE 与超长上下文系统上线前 8 项工程检查清单**：
+1. 任何 Causal Context Parallelism 必须启用 **ZigZag 首尾配对** 与 `if mask.all(): continue` 纯上三角跳过，并在单测断言全 Rank 误差 `< 1e-5`；
+2. 配置 Ulysses CP 前务必核对 $P_{\text{cp}} \le n_{\text{kv}}$，超过 GQA KV 头数立即升级为 **USP（机内 Ulysses + 机间 ZigZag Ring）**；
+3. MoE 训练优先启用 **Aux-Free 动态偏置** 与 **节点受限路由（Top-$M$ 节点）**，将跨机 IB 扇出流量直接砍半；
+4. MoE 单卡本地专家计算严禁 Python 循环逐专家调 `matmul`，必须对接 **Grouped GEMM（DeepGEMM / CUTLASS）** 消除碎核启动；
+5. 线上 MoE 推理必须按 $B_{\text{expert}} = B_{\text{global}} K / E$ 核验单专家算术强度，避免停留在“读全量权重、算极小 Batch”的优惠券陷阱区；
+6. 大 EP 推理配置 **EPLB 冗余热专家复制** 与动态激活缓冲上限防护，防止突发垂直流量把热点专家所在卡打至 OOM；
+7. 使用 `DeepEP` / 通信库时区分训练（高吞吐 Normal + SM 隔离）与 Decode（纯 RDMA IBGDA Low-Latency + 双微批乒乓）；
+8. 采用 MLA 架构时确认推理后端启用 **矩阵吸收融合内核（`FlashMLA` / FlashInfer MLA）**，切勿先解压 KV 再跑普通 Attention。
+
 ## 4. 融通精讲：开源书 × 公开课 × 标杆源码 × 论文合流
 
 ### 4.1 多源知识融通（统一视角与关键洞察）
@@ -360,17 +449,27 @@ if __name__ == "__main__":
 
 
 ## 5. 知识掌握清单
-- [ ] 能定量说明超长上下文（128K–1M）为何即便有 FlashAttention + Checkpointing 仍必须引入 Context Parallelism
-- [ ] 能画出 ZigZag Ring Attention 的首尾配对分块法，并定量解释为何比顺序切片消除 7× 级 Causal 负载不均
-- [ ] 能从通信原语、通信量、计算重叠能力与 GQA Head 扩展上限 4 个维度对比 Ring Attention 与 DeepSpeed Ulysses
-- [ ] 掌握 MoE 层 `Dispatch All-to-All` → `Grouped GEMM` → `Combine All-to-All` 的完整数据流与通信量估算
-- [ ] 理解热点专家对集群吞吐与显存的双重杀伤，以及 DeepSeek-V3 Auxiliary-Loss-Free 偏置均衡的工作原理
-- [ ] 掌握 DeepSeek-V3 细粒度 FP8 训练（$1\times 128$ / $128\times 128$ Scaling + 周期性 FP32 累加提升）的底层动机
-- [ ] 理解 DualPipe 如何通过双向流水线将跨节点 `All-to-All` 藏在本地计算背后，以及其权重双份显存代偿
-- [ ] 能用 $B_{\text{expert}} = B_{\text{global}} \cdot K / E$ 推导 MoE 推理为何需要 PD 分离 + 超大 EP 域来把专家 GEMM 拉回 Compute-bound
+- [ ] `[L1]` 能定量说明超长上下文（128K–1M）为何即便有 FlashAttention + Checkpointing 仍必须引入 Context Parallelism
+- [ ] `[L1]` 能画出 ZigZag Ring Attention 的首尾配对分块法，并定量解释为何比顺序切片消除 $7\times\text{–}15\times$ Causal 负载不均
+- [ ] `[L1]` 能从通信原语、通信量、计算重叠能力与 GQA Head 扩展上限 4 个维度对比 Ring Attention、Ulysses 与 USP
+- [ ] `[L2]` 掌握 MoE 层 `Dispatch All-to-All` → `Grouped GEMM` → `Combine All-to-All` 的完整数据流与 FP8/BF16 通信量公式
+- [ ] `[L2]` 理解热点专家对集群吞吐与显存的双重杀伤，以及 DeepSeek-V3 Auxiliary-Loss-Free 偏置均衡与线上 EPLB 冗余复制的原理
+- [ ] `[L2]` 能用优惠券收集者概率与 $B_{\text{expert}} = B_{\text{global}} \cdot K / E$ 解释 MoE 中等 Batch 带宽陷阱，以及为何 Decode 需要超大 EP
+- [ ] `[L2]` 掌握 DeepSeek-V3 节点受限路由（Top-$M$ 节点）如何匹配机内 NVLink 与跨机 IB 的带宽非对称性
+- [ ] `[L3]` 深入理解 DualPipe 如何通过双向流水线 + $B/W$ 拆解藏光跨节点 `All-to-All`，及其 $2\times$ 参数显存代偿
+- [ ] `[L3]` 能讲清 `DeepEP` 双模式内核（Normal SM 隔离 vs Low-Latency 纯 RDMA IBGDA 零 CPU 介入）与双微批乒乓重叠机理
+- [ ] `[L3]` 能推导 `FlashMLA` 矩阵吸收如何把压缩潜向量 $c_t^{KV}$ 转化为 128 Q-Head 共享的高算术强度 MQA 吃满 Hopper WGMMA
 
 ## 6. 单卡适配动手 Lab
 > **TDD Kata 快速入口**：先在 `./labs/exercise.py` 实现 ZigZag Ring Attention、DeepSeek-V3 Aux-Free 均衡与 MoE 优惠券带宽模型，再运行 `python scripts/run-labs.py --node moe-cp-scaling`（`--mode bugs` 复现 7× 偏斜与路由坍塌）。
+
+### Kata 输入/输出验证契约
+
+| 核心验收模块 | 输入契约 | 必须通过的关键不变量 |
+| :--- | :--- | :--- |
+| **ZigZag Ring CP 切分与验证** | 序列长 $N$、$P_{\text{cp}}$、$Q, K, V$ | 严格生成首尾配对 `{r, 2P-1-r}`，各 Rank 有效计算对数严格相等（偏斜 `1.00x`），输出对齐 SDPA `< 1e-5` |
+| **DeepSeek Aux-Free 动态偏置均衡** | 偏斜门控分数、专家数 $E$、Top-$K$、步长 $\gamma$ | 仅更新选路偏置 $b_i$ 不篡改输出加权权重，热点过载倍数稳定收敛至趋近 `1.0x` |
+| **MoE 优惠券与 EP 有效 Batch 模型** | $E, K, B_{\text{global}}, P_{\text{ep}}$、单卡显存与 KV 大小 | 准确计算期望激活专家数 $E(1-(1-K/E)^B)$ 与 $B_{\text{expert}} = B_{\text{global}}K/E$ |
 
 ### Lab 1：单机多进程 Causal ZigZag Ring Attention 验证（`./labs/lab1_zigzag_ring_cp.py`）
 1. **实验步骤**：将第 3 节的模拟版升级为基于 `torch.distributed`（`gloo` 后端 4 进程，单机 CPU/GPU 均可跑）的真实多进程 Ring Attention：每步通过 `dist.irecv` + `dist.isend` 沿环真实传递 $K_j, V_j$ 块并累加 Online Softmax。对比顺序切分 vs ZigZag 切分在 `seq_len = 2048` 下 4 个进程的真实墙钟耗时、最大/最小负载比，并与单卡全序列 SDPA 对齐数值。
@@ -384,9 +483,15 @@ if __name__ == "__main__":
 2. **预期量化验证**：你会清晰看到：在 `EP=8`（单机 8×80GB H100，总显存 640GB）上连 FP8 权重（671GB）都装不下；到 `EP=32` 时勉强装下权重但 KV 池紧缺导致 $B_{\text{expert}} \approx 10 \sim 20$（严重 Memory-bound）；扩展到 `EP=128~320` 后，KV 池暴涨撑起数千并发，$B_{\text{expert}}$ 跃升至 $100+$，成功逼近 Compute-bound 高吞吐！
 3. **常见踩坑点**：估算 MoE 推理吞吐时，切勿用总参数 671B 去算 Decode 读权重时间——若当前 Batch 极小（如 $B=1$），最多只激活 $K=8$ 个专家（仅读 ~37B 权重）；但一旦 $B \ge 64$，根据概率论优惠券收集问题（$1 - (1 - 8/256)^{64} \approx 87\%$），**几乎全部 256 个专家都会至少命中 1 个 Token，每步不得不把完整 671B 权重全读一遍！** 这正是 MoE 中等 Batch 下的隐形带宽陷阱。
 
+### 进阶挑战（Stretch Challenges）
+
+- **`[S1]` 实现 EPLB 热点专家冗余复制仿真器**：输入 Zipf 偏斜的 256 专家线上访问计数，给定 `320` 个物理专家槽位（多出 64 个冗余副本），用贪心最大均载算法把最热专家复制到多张 GPU，验证集群最慢热点卡的负载均衡度如何从 `3.8×` 降至 `< 1.2×`。
+- **`[S2]` 验证 MLA 矩阵吸收数学等价性**：用 30 行 PyTorch 写出标准上投影 MLA（先用 $W^{UK}, W^{UV}$ 解压 $c_t^{KV}$ 再算 Attention）与 `FlashMLA` 吸收版（先把 $W^{UK}$ 吸收到 $q_t^C$、再把 $W^{UV}$ 吸收到 $W^O$），验证输出绝对误差 `< 1e-5` 且 KV 缓存字节直降 $5\times\text{–}15\times$。
+- **`[S3]` DualPipe 双向零气泡调度甘特图**：参照 `deepseek-ai/DualPipe` 逻辑写一个 8 阶段双向微批模拟器，绘出前向 `All-to-All` 如何精准落入反向本地计算槽，定量对比 1F1B 与 DualPipe 的通信暴露占比与气泡率。
+
 ## 7. 过关自检题（含折叠参考要点）
 
-1. **在 Causal Attention 下做 4 卡 Ring Attention，如果按顺序切分 `[0..N/4), ..., [3N/4..N)` 会产生多严重的负载不均？ZigZag 切分怎么一行思想就彻底解决？**
+1. **`[L1]` 在 Causal Attention 下做 4 卡 Ring Attention，如果按顺序切分 `[0..N/4), ..., [3N/4..N)` 会产生多严重的负载不均？ZigZag 切分怎么一行思想就彻底解决？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -395,7 +500,7 @@ if __name__ == "__main__":
 
 </details>
 
-2. **对比 Ring Attention 与 DeepSpeed Ulysses：两者的通信原语分别是什么？当模型使用 GQA 且 KV Head 数只有 8 时，为什么 Ulysses 扩展到 16 卡会撞墙？生产界怎么破局？**
+2. **`[L1]` 对比 Ring Attention 与 DeepSpeed Ulysses：两者的通信原语分别是什么？当模型使用 GQA 且 KV Head 数只有 8 时，为什么 Ulysses 扩展到 16 卡会撞墙？生产界怎么破局？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -405,7 +510,7 @@ if __name__ == "__main__":
 
 </details>
 
-3. **MoE 训练和推理中，如果 Router 出现热点专家（例如 80% Token 涌向 Expert 3），会造成什么系统级灾难？DeepSeek-V3 的 Auxiliary-Loss-Free 策略有何高明之处？**
+3. **`[L2]` MoE 训练和推理中，如果 Router 出现热点专家（例如 80% Token 涌向 Expert 3），会造成什么系统级灾难？DeepSeek-V3 的 Auxiliary-Loss-Free 策略有何高明之处？**
 
 <details><summary>参考思路与定量要点</summary>
 
@@ -414,11 +519,51 @@ if __name__ == "__main__":
 
 </details>
 
-4. **DeepSeek-V3 的 DualPipe 为什么能把原本占半壁江山的跨节点 MoE `All-to-All` 通信开销几乎藏光？它付出了什么核心代价？**
+4. **`[L2]` DeepSeek-V3 的 DualPipe 为什么能把原本占半壁江山的跨节点 MoE `All-to-All` 通信开销几乎藏光？它付出了什么核心代价？**
 
 <details><summary>参考思路与定量要点</summary>
 
 - **隐藏原理**：在单向 1F1B 中，同一时刻单卡要么在算前向、要么在算反向，很难把大块跨机 `All-to-All` 与独立重计算完美拆开交错；DualPipe 从流水线两端**双向同时注入 Micro-batch**，将前向和反向切细为 `Attention / Dispatch / MLP / Combine`，让**前向流的跨机 `All-to-All` 与反向流的本地 Attention/MLP 算子并发执行**（反之亦然），并借助 DeepEP 仅划出约 20 个 SM 专司异步通信，其余 112 个 SM 满血计算，实现近零通信暴露。
 - **核心代价**：① **权重双份保存（2× 参数显存）**，因为双向流水线让每张卡同时处于两个对称阶段；② 对通信库定制（DeepEP SM 隔离）、双向调度编排复杂度要求极高，且需足够大 Micro-batch 数以保持双流稳态满载。
+
+</details>
+
+5. **`[L2]` 为什么同样是 671B-A37B 的 DeepSeek-V3，在 `B=64` 中等并发下推理性价比极差，而把 Decode 扩到 `EP=128–320` 并发推上 4,000+ 后单卡吞吐反而暴涨？请用优惠券收集概率与 $B_{\text{expert}}$ 公式量化解释。**
+
+<details><summary>参考思路与定量要点</summary>
+
+- **优惠券收集者陷阱**：256 个专家每次选 8 个，单 Token 命中某专家概率 $p = 8/256 = 1/32$。在 `B=64` 时，每个专家被至少 1 个 Token 命中的概率已高达 $1 - (1 - 1/32)^{64} \approx \mathbf{86.9\%}$——硬件几乎被迫把整份 671B 权重从 HBM 完整扫了一遍，但平均落到每个专家的 Token 数 $B_{\text{expert}} = 64 \times 8 / 256 = \mathbf{2.0}$！读 671 GB 只算 2 个 Token 的矩阵向量乘，算力浪费超 98%！
+- **超大 EP 破局**：把 256 个专家摊到 128–320 张卡后，每卡仅存 1–2 个专家（权重仅占 3–6 GB），瞬间腾出 50+ GB 显存作超大 KV 池支撑全集群 $B_{\text{global}} \ge 4096$；此时 $B_{\text{expert}} = 4096 \times 8 / 256 = \mathbf{128+}$，直接把所有专家 Grouped GEMM 推回 FP8 Tensor Core 高效区！
+
+</details>
+
+6. **`[L3]` `deepseek-ai/DeepEP` 为什么要为训练/Prefill 与 Decode 维护截然不同的 Normal Kernels 与 Low-Latency Kernels？`FlashMLA` 的矩阵吸收又是怎么让低秩压缩反过来提升 Decode 算术强度的？**
+
+<details><summary>参考思路与定量要点</summary>
+
+- **`DeepEP` 双模式分化**：
+  1. **Normal Kernels（训练 / Prefill）**：核心目标是**极高总带宽吞吐**，采用“跨机 IB 先合并发 1 份到目标节点中转 GPU → 机内 NVLink 扇出”的跨域接力，原生传 FP8 减半流量，并锁死通信只占 ~20 个 SM 避免饿死并行 Grouped GEMM；
+  2. **Low-Latency Kernels（大 EP Decode）**：核心目标是**极低微秒尾延迟**，直接走 **NVSHMEM + IBGDA（GPU 线程直写 IB 网卡 Doorbell）** 彻底消除 CPU 代理线程唤醒抖动，配合异步接收 Hook（等待期 0 SM 占用）把跨 128–256 卡的 Dispatch 压至 ~163 µs；
+- **`FlashMLA` 矩阵吸收魔法**：MLA 将 KV 压为 576 维潜向量 $c_t^{KV}$；利用结合律将上投影 $W^{UK}$ 提前乘到当前 Query 上（$q^{\text{abs}} = q W^{UK\top}$），无需解压回 128 个独立 KV Head，使全部 **128 个 Query Head 在片上共享同一份 576 维潜向量**（退化为 $n_{\text{kv}}=1$ 的超高复用 MQA），1 次 HBM 读取即可喂满 Hopper WGMMA 128 行矩阵乘！
+
+</details>
+
+7. **`[Staff]` 全栈架构设计三连追问：你要为一款 500B 总参 / 30B 激活（$E=128, K=8, L=64$，MLA KV $64\text{ KB/tok}$）的旗舰 MoE 模型，同时设计 **256K 超长上下文预训练（512×H100 集群）** 与 **高并发在线推理（128×H100 集群，双 SLO: TTFT $\le 1.5\text{ s}$, TPOT $\le 30\text{ ms}$）** 架构，请回答三连追问：**
+   - **追问 A（512 卡 256K 训练的 5D 并行拓扑）**：如何组合 `(PP, EP, CP, DP)` 以及节点受限路由？明确说明 CP 应该选 Ring、Ulysses 还是 USP，以及为什么此处建议 `TP = 1`（或最小化 TP）？
+   - **追问 B（128 卡在线推理的 PD 分离与异构 EP 规划）**：Prefill 池与 Decode 池各自该用多大的 EP 与 Attention 并行方式（TP vs DP）？核算 Decode 池在 16K 平均上下文下能把单专家 $B_{\text{expert}}$ 推到多少？
+   - **追问 C（线上推理通信掩盖与突发防崩防线）**：Decode 端大 EP 每层都要走跨机 `All-to-All` Dispatch/Combine，64 层叠加如果裸跑会吃掉多少毫秒？如何结合 **DeepEP IBGDA + 双微批乒乓（Micro-batch Ping-Pong）+ EPLB 冗余副本** 把 64 层通信压进 30 ms TPOT 红线内？
+
+<details><summary>Staff 级三连参考架构要点</summary>
+
+- **追问 A（512 卡 256K 训练 5D 方案）**：
+  - MoE + MLA 下，激活与参数已主要靠 EP/PP/CP 分摊，**将 `TP = 1`**（或仅在显存吃紧时设 `TP = 2`）可省去最卡关键路径的层内 TP AllReduce；
+  - 典型 5D 切分：**`EP = 32`（4 机 × 8 卡，节点受限路由 Top-2 节点把跨机 IB 流量压半）× `PP = 8`（DualPipe 双向零气泡隐藏跨机 All-to-All）× `CP = 2` 或 `4`（256K 序列用 ZigZag Ring CP，每卡仅扛 64K–128K 轻松 100% 隐藏跨机 P2P）× `DP`**（确保总积 $= 512$）；训练路由配 **Aux-Free 动态偏置** + **FP8 细粒度块缩放 + DeepGEMM 两级累加**。
+- **追问 B（128 卡推理 PD 异构拓扑）**：
+  - 500B FP8 权重约 `500 GB`（热核约 12 GB，路由专家 ~488 GB）；
+  - **Prefill 池（如 32 卡 = 4 机，拆为 2 组 `EP=16` 或 1 组 `EP=32` + Attention DP）**：Prefill 一次输入数千 Token，$B_{\text{expert}}$ 天然很高，只需够放权重（`EP=16` 每卡 30.5 GB 权重 + 12 GB 热核 = 42.5 GB）即可满算力运行，最小化跨机 All-to-All 域；
+  - **Decode 池（96 卡 = 12 机，组建单一超大 `EP=96` 域 + Attention DP96）**：每卡路由专家仅 `488/96 ≈ 5.1 GB`（再留 ~2.5 GB 放冗余热专家副本 EPLB）+ 12 GB 热核 = `~20 GB`，每卡腾出高达 **`52 GB` KV 池**！按 16K 上下文 MLA KV（`1.0 GB/条`）计，单卡可扛 50 条 $\Rightarrow$ 全池 $B_{\text{global}} = 96 \times 50 = 4,800$ 条 $\Rightarrow B_{\text{expert}} = 4800 \times 8 / 128 = \mathbf{300\text{ tok/expert}}$，稳稳吃满 H100 FP8 Tensor Core！
+- **追问 C（64 层跨机通信压进 30 ms TPOT 组合拳）**：
+  - 若 64 层裸跑普通 NCCL `All-to-All`，单层 Dispatch+Combine 耗 ~0.6–0.8 ms，64 层光通信就吃掉 `40–50 ms`，直接击穿 30 ms TPOT 红线！
+  - 三连组合拳：① 切换 **`DeepEP` Low-Latency IBGDA 内核**（GPU 直写网卡 Doorbell 零 CPU 抖动，原生 FP8 传 Dispatch），单层往返压至 ~0.30–0.40 ms；② 实施 **双微批乒乓（Micro-batch Ping-Pong）**：把每卡本地 Batch 劈成微批 A 和微批 B 交替发射——A 走 IBGDA 异步通信（Hook 0 SM 占用）时，B 满血占满 132 SM 跑 `FlashMLA` 与 `Shared Expert`/`Grouped GEMM`，两拍交错将通信暴露压至近零；③ 开启 **EPLB 动态热专家复制**，每隔数分钟依据线上路由直方图重排热点专家副本，杜绝垂直流量热点把 TPOT 顶穿！
 
 </details>

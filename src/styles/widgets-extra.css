@@ -1,4 +1,4 @@
-/* Extra Interactive Teaching Simulators (Widgets 6-20)
+/* Extra Interactive Teaching Simulators (Widgets 6-26)
  * Theme-compatible with Studio light/dark CSS variables */
 
 :root {
@@ -941,8 +941,453 @@
   border-color: var(--danger) !important;
 }
 
+/* 16. CaMeL Security & MCP Schema Pinning */
+.widget-grid--3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+
+.wx-textarea {
+  width: 100%;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-subtle);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  resize: vertical;
+  outline: none;
+  transition: border-color 120ms ease;
+}
+
+.wx-textarea:focus {
+  border-color: var(--accent);
+  background: var(--surface);
+}
+
+.wx-cm-src-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.wx-cm-src {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  cursor: pointer;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+
+.wx-cm-src.is-on {
+  background: var(--surface);
+  border-color: var(--accent-border);
+}
+
+.wx-cm-src.is-on.is-tainted {
+  background: var(--danger-bg);
+  border-color: color-mix(in srgb, var(--danger) 50%, var(--border));
+}
+
+.wx-cm-src__main {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.wx-cm-src__meta {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-secondary);
+  margin-top: 2px;
+}
+
+.wx-cm-src__sample {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  margin-top: 2px;
+}
+
+.wx-cm-steps,
+.wx-cm-gates,
+.wx-cm-digests,
+.wx-cm-findings {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wx-cm-step,
+.wx-cm-gate {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  font-size: 11.5px;
+}
+
+.wx-cm-step__txt {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--mono);
+  line-height: 1.5;
+}
+
+.wx-cm-gate.is-ok {
+  border-color: color-mix(in srgb, var(--mastered) 40%, var(--border));
+  background: var(--mastered-bg);
+}
+
+.wx-cm-gate.is-fail {
+  border-color: color-mix(in srgb, var(--danger) 50%, var(--border));
+  background: var(--danger-bg);
+}
+
+.wx-cm-gate__expr {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--ink-secondary);
+  margin-top: 2px;
+}
+
+.wx-cm-hash-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+}
+
+.wx-cm-hash {
+  font-family: var(--mono);
+  font-size: 11px;
+  word-break: break-all;
+  color: var(--ink);
+}
+
+.wx-cm-hl-box {
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--ink);
+  max-height: 135px;
+  overflow-y: auto;
+}
+
+.wx-cm-hl {
+  background: color-mix(in srgb, var(--danger) 24%, transparent);
+  color: var(--danger);
+  border-bottom: 1.5px solid var(--danger);
+  border-radius: 3px;
+  padding: 0 2px;
+  font-weight: 700;
+}
+
+.wx-cm-finding {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--danger) 42%, var(--border));
+  background: var(--danger-bg);
+  font-size: 11.5px;
+  color: var(--ink);
+}
+
+.wx-cm-finding__hits {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--danger);
+  margin-top: 3px;
+  word-break: break-all;
+}
+
+.wx-cm-clean {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--mastered) 40%, var(--border));
+  background: var(--mastered-bg);
+  color: var(--mastered);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+/* 17. Blackwell CuTe Swizzle 8x8 Grid */
+.wx-swz-grid {
+  display: grid;
+  grid-template-columns: 34px repeat(8, minmax(0, 1fr));
+  gap: 3px;
+  font-family: var(--mono);
+}
+
+.wx-swz-corner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--ink-muted);
+}
+
+.wx-swz-hdr {
+  padding: 4px 2px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--ink-secondary);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all 120ms ease;
+}
+
+.wx-swz-hdr:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.wx-swz-hdr.is-active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.wx-swz-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 36px;
+  padding: 2px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink-secondary);
+  cursor: pointer;
+  transition: transform 110ms ease, border-color 110ms ease;
+}
+
+.wx-swz-cell:hover {
+  transform: scale(1.04);
+  border-color: var(--accent);
+}
+
+.wx-swz-cell.is-clean {
+  background: var(--mastered-bg);
+  border-color: var(--mastered);
+  color: var(--mastered);
+}
+
+.wx-swz-cell.is-conflict {
+  background: var(--danger-bg);
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.wx-swz-cell.is-focus {
+  box-shadow: 0 0 0 2px var(--accent);
+}
+
+.wx-swz-cell__b {
+  font-size: 10.5px;
+  font-weight: 750;
+  line-height: 1.1;
+}
+
+.wx-swz-cell__w {
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1.1;
+}
+
+.wx-swz-cell__p {
+  font-size: 8.5px;
+  color: var(--ink-muted);
+  line-height: 1.1;
+}
+
+/* 18. Sequence Packing Bins & T x T Attention Mask Matrix */
+.wx-sp-bins {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.wx-sp-bin-row {
+  display: grid;
+  grid-template-columns: 30px 1fr;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+
+.wx-sp-bin-lbl {
+  color: var(--ink-muted);
+  font-weight: 650;
+  text-align: right;
+}
+
+.wx-sp-bin-track {
+  display: flex;
+  height: 18px;
+  border-radius: 5px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+}
+
+.wx-sp-seg {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  font-size: 9.5px;
+  font-weight: 700;
+  border-right: 1px solid rgba(255, 255, 255, 0.25);
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.wx-sp-pad {
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9px;
+  font-weight: 650;
+  color: var(--ink-muted);
+  background: repeating-linear-gradient(
+    -45deg,
+    var(--surface-subtle),
+    var(--surface-subtle) 4px,
+    var(--border) 4px,
+    var(--border) 6px
+  );
+}
+
+.wx-sp-matrix-wrap {
+  overflow-x: auto;
+}
+
+.wx-sp-mat {
+  display: grid;
+  grid-template-columns: 28px repeat(16, minmax(16px, 1fr));
+  gap: 2px;
+  font-family: var(--mono);
+}
+
+.wx-sp-mat-corner,
+.wx-sp-mat-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9px;
+  font-weight: 700;
+  padding: 2px 0;
+  color: var(--ink-muted);
+}
+
+.wx-sp-mcell {
+  aspect-ratio: 1 / 1;
+  min-height: 16px;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 9px;
+  font-weight: 750;
+  padding: 0;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 90ms ease;
+}
+
+.wx-sp-mcell:hover {
+  transform: scale(1.12);
+  z-index: 2;
+}
+
+.wx-sp-mcell.is-sel {
+  box-shadow: 0 0 0 2px var(--ink);
+  z-index: 3;
+}
+
+.wx-sp-mcell--masked {
+  background: var(--surface-subtle);
+  color: var(--ink-muted);
+  opacity: 0.55;
+}
+
+.wx-sp-mcell--ok {
+  color: #fff;
+  border-color: transparent;
+}
+
+.wx-sp-mcell--leak {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+}
+
+/* 19. Warm-Pool Sandbox Visual Slots */
+.wx-wp-slots {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 9px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  min-height: 32px;
+}
+
+.wx-wp-slot {
+  width: 13px;
+  height: 13px;
+  border-radius: 4px;
+  display: inline-block;
+  transition: background 150ms ease;
+}
+
+.wx-wp-slot.is-ready {
+  background: var(--mastered);
+}
+
+.wx-wp-slot.is-refill {
+  background: var(--learning-bg);
+  border: 1.5px dashed var(--learning);
+}
+
 /* Responsive */
 @media (max-width: 860px) {
+  .widget-grid--3 {
+    grid-template-columns: 1fr;
+  }
   .wx-tile-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
